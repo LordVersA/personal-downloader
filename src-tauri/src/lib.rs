@@ -1003,6 +1003,128 @@ fn spotify_list(html: &str) -> Option<Value> {
     (!tracks.is_empty()).then(|| json!({"title": e["name"], "kind": e["type"], "thumb": thumb, "tracks": tracks}))
 }
 
+// starts with "Browser cookies", so the UI offers to import them
+const SUNO_LOGIN: &str =
+    "Browser cookies: Suno only gives audio to signed-in listeners. Sign in to suno.com in your browser, then import its cookies.";
+const SUNO_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+
+// ("song" | "playlist", id) from suno.com/song/<uuid> or suno.com/playlist/<uuid>
+fn suno_id(url: &str) -> Option<(&'static str, String)> {
+    let path = url.split(['?', '#']).next()?;
+    let segs: Vec<&str> = path.split('/').collect();
+    let at = segs.iter().position(|s| *s == "song" || *s == "playlist")?;
+    let id = segs.get(at + 1)?.to_ascii_lowercase();
+    (id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+        .then(|| (if segs[at] == "song" { "song" } else { "playlist" }, id))
+}
+
+// The suno.com login's __client cookie from the imported cookies.txt
+fn suno_client(cookies: &str) -> Option<String> {
+    cookies.lines().find_map(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        (f.len() > 6 && f[0].trim_start_matches("#HttpOnly_").ends_with("auth.suno.com") && f[5] == "__client")
+            .then(|| f[6].trim().to_string())
+    })
+}
+
+// {title, kind, thumb, tracks: [{title, artist, url, ext, thumb}]} for a Suno song or playlist. Suno hides the audio from
+// signed-out visitors (its player gets encrypted files instead), so this signs in with the browser's suno.com login, the
+// way suno.com does: the __client cookie buys a short-lived token from auth.suno.com. aria2c downloads each audio link.
+#[tauri::command]
+async fn suno_tracks(app: AppHandle, url: String, proxy: String) -> Result<Value, String> {
+    let client = std::fs::read_to_string(cookies_file(&app)).ok().as_deref().and_then(suno_client).ok_or(SUNO_LOGIN)?;
+    let p = if proxy.is_empty() { None } else { Some(ureq::Proxy::new(&proxy).map_err(|e| format!("Bad proxy: {e}"))?) };
+    let agent: ureq::Agent = ureq::Agent::config_builder().proxy(p).timeout_global(Some(Duration::from_secs(20))).build().into();
+    // a share link (suno.com/s/<code>) redirects to the song or playlist
+    let url = match url.split_once("/s/") {
+        Some((_, code)) if suno_id(&url).is_none() => {
+            let code: String = code.chars().take_while(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).collect();
+            let r = agent
+                .get(&format!("https://suno.com/s/{code}"))
+                .config()
+                .max_redirects(0)
+                .build()
+                .header("User-Agent", SUNO_UA)
+                .call()
+                .map_err(|e| format!("Couldn't reach Suno\n{e}"))?;
+            r.headers().get("location").and_then(|l| l.to_str().ok()).unwrap_or_default().to_string()
+        }
+        _ => url,
+    };
+    let (kind, id) = suno_id(&url).ok_or("Not a Suno song or playlist link")?;
+    let json = |r: Result<ureq::http::Response<ureq::Body>, ureq::Error>| -> Result<Value, String> {
+        let text = r.and_then(|mut r| r.body_mut().read_to_string()).map_err(|e| format!("Couldn't reach Suno\n{e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("Suno sent something unexpected\n{e}"))
+    };
+    let cookie = format!("__client={client}");
+    let clerk = "https://auth.suno.com/v1/client";
+    let me = json(
+        agent
+            .get(&format!("{clerk}?_clerk_js_version=5.56.0"))
+            .header("User-Agent", SUNO_UA)
+            .header("Origin", "https://suno.com")
+            .header("Cookie", &cookie)
+            .call(),
+    )?;
+    let sid = me["response"]["last_active_session_id"].as_str().ok_or(SUNO_LOGIN)?;
+    let token = json(
+        agent
+            .post(&format!("{clerk}/sessions/{sid}/tokens?_clerk_js_version=5.56.0"))
+            .header("User-Agent", SUNO_UA)
+            .header("Origin", "https://suno.com")
+            .header("Cookie", &cookie)
+            .send_empty(),
+    )?;
+    let bearer = format!("Bearer {}", token["jwt"].as_str().ok_or(SUNO_LOGIN)?);
+    let api = |path: &str| {
+        json(
+            agent
+                .get(&format!("https://studio-api.prod.suno.com/api/{path}"))
+                .header("User-Agent", SUNO_UA)
+                .header("Authorization", &bearer)
+                .call(),
+        )
+    };
+    let (title, thumb, clips) = if kind == "song" {
+        let c = api(&format!("clip/{id}"))?;
+        (c["title"].clone(), c["image_large_url"].clone(), vec![c])
+    } else {
+        let mut clips: Vec<Value> = vec![];
+        let mut first = Value::Null;
+        for page in 1..=50 {
+            let mut v = api(&format!("playlist/{id}/?page={page}"))?;
+            let batch: Vec<Value> = v["playlist_clips"].as_array_mut().map(std::mem::take).unwrap_or_default();
+            let before = clips.len();
+            for c in batch.into_iter().map(|e| e["clip"].clone()) {
+                if c["id"].is_string() && !clips.iter().any(|o| o["id"] == c["id"]) {
+                    clips.push(c);
+                }
+            }
+            if page == 1 {
+                first = v;
+            }
+            if clips.len() == before || clips.len() as u64 >= first["num_total_results"].as_u64().unwrap_or(0) {
+                break;
+            }
+        }
+        (first["name"].clone(), first["image_url"].clone(), clips)
+    };
+    // a hidden song's audio_url is ".../api/forbidden"; encrypted player files are never used
+    let tracks: Vec<Value> = clips
+        .iter()
+        .filter_map(|c| {
+            let u = c["audio_url"].as_str().filter(|u| u.starts_with("https://") && !u.contains("/api/"))?;
+            let ext =
+                u.split(['?', '#']).next()?.rsplit_once('.').map(|(_, e)| e).filter(|e| ["mp3", "m4a", "wav"].contains(e)).unwrap_or("mp3");
+            Some(json!({"title": c["title"], "artist": c["display_name"], "url": u, "ext": ext, "thumb": c["image_url"]}))
+        })
+        .collect();
+    if tracks.is_empty() {
+        return Err("Suno didn't give a download link for this link's songs. Only songs your account may download can be saved.".into());
+    }
+    Ok(json!({"title": title, "kind": kind, "thumb": thumb, "tracks": tracks}))
+}
+
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum Tool {
     YtDlp,
@@ -1010,6 +1132,7 @@ enum Tool {
     GalleryDl,
     Streamlink,
     Spotify,
+    Suno,
     Nm3u8,
 }
 
@@ -1038,6 +1161,8 @@ fn pick_tool(url: &str) -> Tool {
         Tool::Aria2
     } else if site("open.spotify.com") && segs.iter().any(|s| ["track", "album", "playlist", "artist"].contains(s)) {
         Tool::Spotify
+    } else if (site("suno.com") || site("suno.ai")) && matches!(segs.first(), Some(&"song" | &"playlist" | &"s")) {
+        Tool::Suno
     } else if ext == "m3u8" || ext == "mpd" {
         Tool::Nm3u8
     } else if (site("twitch.tv") || site("kick.com")) && segs.len() == 1 || site("youtube.com") && segs.last() == Some(&"live") {
@@ -1079,6 +1204,7 @@ fn route(url: String) -> &'static str {
         Tool::GalleryDl => "gallery-dl",
         Tool::Streamlink => "streamlink",
         Tool::Spotify => "spotify",
+        Tool::Suno => "suno",
         Tool::Nm3u8 => NM3U8,
         _ => "yt-dlp",
     }
@@ -1528,6 +1654,13 @@ fn download(
             }
             cmd.arg(format!("--select-file={f}"));
         }
+        // the saved file's name (a Suno song's title); without one aria2c names it from the link
+        if let Some(n) = name.filter(|n| !n.is_empty()) {
+            if n.contains(['/', '\\']) || n.starts_with('.') {
+                return Err("Invalid file name".into());
+            }
+            cmd.arg(format!("--out={n}"));
+        }
         cmd.arg("--").arg(&url);
         let io = start(&app, id, cmd)?;
         let _ = app.emit("dl", json!({"id": id, "kind": "engine", "engine": "aria2c"}));
@@ -1803,6 +1936,7 @@ pub fn run() {
             torrent_files,
             gallery_files,
             spotify_tracks,
+            suno_tracks,
             live_streams,
             remove_tool,
             download,
@@ -1945,6 +2079,10 @@ mod tests {
             ("https://releases.ubuntu.com/x/ubuntu.iso.torrent?x=1", Aria2),
             ("https://open.spotify.com/intl-de/track/abc", Spotify),
             ("https://open.spotify.com/playlist/abc?si=1", Spotify),
+            ("https://suno.com/song/0cb4dcee-8e29-4c9f-9568-a0b090ef580b", Suno),
+            ("https://suno.com/playlist/990fd5fe-70d2-449b-8a4d-3cb0a7d3e805?sh=x", Suno),
+            ("https://suno.com/s/AbC123xyz", Suno),
+            ("https://suno.com/explore", YtDlp),
             ("https://cdn.example.com/live/master.m3u8?token=1", Nm3u8),
             ("https://example.com/stream.MPD", Nm3u8),
             ("https://www.twitch.tv/somechannel", Streamlink),
@@ -2044,6 +2182,17 @@ mod tests {
         let v = tauri::async_runtime::block_on(spotify_tracks(url, std::env::var("PD_PROXY").unwrap_or_default())).unwrap();
         assert_eq!(v["kind"], "album");
         assert_eq!(v["tracks"].as_array().unwrap().len(), 18);
+    }
+
+    #[test]
+    fn reads_suno_links_and_login() {
+        let song = "https://suno.com/song/0CB4DCEE-8e29-4c9f-9568-a0b090ef580b?sh=x";
+        assert_eq!(suno_id(song), Some(("song", "0cb4dcee-8e29-4c9f-9568-a0b090ef580b".into())));
+        assert_eq!(suno_id("https://suno.com/playlist/990fd5fe-70d2-449b-8a4d-3cb0a7d3e805/").unwrap().0, "playlist");
+        assert_eq!(suno_id("https://suno.com/song/../../etc"), None);
+        let jar = "#HttpOnly_.suno.com\tTRUE\t/\tTRUE\t0\t__client\tnope\nauth.suno.com\tFALSE\t/\tTRUE\t0\t__client_x\tnope\n#HttpOnly_auth.suno.com\tFALSE\t/\tTRUE\t0\t__client\tabc \n";
+        assert_eq!(suno_client(jar).as_deref(), Some("abc"));
+        assert_eq!(suno_client("# Netscape HTTP Cookie File\n"), None);
     }
 
     #[test]

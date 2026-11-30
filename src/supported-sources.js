@@ -23,6 +23,7 @@ export function supportedSources(extractors) {
   }
   for (const [name, domain] of GALLERIES) add(name, name, domain, "images", "gallery-dl");
   for (const [key, name, domain] of [["youtube", "YouTube", "youtube.com"], ["twitch", "Twitch", "twitch.tv"], ["kick", "Kick", "kick.com"]]) add(key, name, domain, "live", "streamlink");
+  add("suno", "Suno", "Songs and playlists; sign in to suno.com and import cookies", "media", "aria2c");
   add("direct-files", "Direct file URLs", "Download a file from its direct link", "files", "aria2c");
   add("torrents", "Magnets & torrent files", "Magnet links, .torrent URLs and local .torrent files", "files", "aria2c");
   add("manifests", "HLS / DASH streams", "Unencrypted .m3u8 and .mpd links", "files", "N_m3u8DL-RE");

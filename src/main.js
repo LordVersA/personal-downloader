@@ -311,6 +311,11 @@ pick.addEventListener("submit", (e) => {
     form.link.value = "";
     return closePick();
   }
+  if (pick.dataset.step === "suno") {
+    enqueue(...pick.suno);
+    form.link.value = "";
+    return closePick();
+  }
   if (pick.dataset.step === "live") {
     const { url, title, author } = pick.live, quality = pick.q.value, minutes = Math.round(Math.max(0, Number(pick.minutes.value))) || null;
     enqueue({ url, title, author, quality, minutes, label: quality, tool: "streamlink", live: true, opts: null });
@@ -452,6 +457,7 @@ form.addEventListener("submit", async (e) => {
   if (use === "gallery-dl") return galleryPick(url, !!$("#use").value);
   if (use === "streamlink") return livePick(url, !!$("#use").value);
   if (use === "spotify") return spotifyPick(url);
+  if (use === "suno") return sunoPick(url);
   // a YouTube channel lists one tab at a time
   const base = url.match(CHANNEL)?.[1];
   fetchLink(base ? `${base}/videos` : url, base && { base, tab: "videos" });
@@ -604,6 +610,47 @@ async function spotifyPick(url) {
   songs.forEach(addEntry);
   pl.loading = false;
   listCount();
+}
+
+// A Suno song or playlist: the audio links Suno gives the signed-in browser (imported cookies), each saved by aria2c as
+// "Artist - Title.mp3"; a playlist goes into a folder named after it
+async function sunoPick(url) {
+  if (probeId) invoke("cancel", { id: probeId });
+  closePick();
+  const id = (probeId = nextId++);
+  fetchBtn.classList.add("busy");
+  fetchBtn.textContent = "Fetching…";
+  appendProbeLog("Reading the Suno link…");
+  logEl.hidden = false;
+  let s;
+  try {
+    s = await invoke("suno_tracks", { url, proxy: proxy() });
+    if (id !== probeId) return;
+  } catch (err) {
+    if (id !== probeId) return;
+    if (needsCookies(err)) askCookies(err, () => sunoPick(url));
+    errorEl.innerHTML = errHtml(signedInAnyway(err));
+    errorEl.hidden = false;
+  } finally {
+    if (id === probeId) {
+      probeId = 0;
+      fetchBtn.classList.remove("busy");
+      fetchBtn.textContent = "Find download";
+    }
+  }
+  if (!s) return;
+  const many = s.kind === "playlist";
+  const folder = many ? `${dir}${dir.endsWith(SEP) ? "" : SEP}${safeName(s.title)}` : undefined;
+  pick.suno = s.tracks.map((t) => {
+    const title = t.artist ? `${t.artist} - ${t.title}` : String(t.title ?? "Suno song");
+    return { url: t.url, title, thumb: t.thumb, name: `${safeName(title)}.${t.ext}`, label: "Suno", tool: "aria2c", opts: null, dir: folder };
+  });
+  pick.dataset.step = "suno";
+  pick.innerHTML = `<header class="pick-head">${btn("close", "Close", ICON.stop)}</header>
+    <footer class="pick-foot"><span class="grow"></span><button class="key" type="submit">Download${many ? ` ${s.tracks.length} songs` : ""}</button></footer>`;
+  pick.firstElementChild.prepend(row("div", "item", null, many ? s.title ?? "Suno playlist" : pick.suno[0].title, [many ? `${s.tracks.length} songs` : "Suno"]));
+  pick.hidden = false;
+  renderHistory();
 }
 
 // A live channel: pick a quality, optionally a time limit, then Record. An offline channel or a link streamlink can't
@@ -816,7 +863,7 @@ async function pump() {
   pump();
   try {
     await invoke("download", { id: it.id, url: it.url, dir: it.dir ?? dir, proxy: proxy(), aria2Options: aria2Options(), opts: it.opts, tool: it.tool ?? "yt-dlp", fast: $("#fast").checked, files: it.files ?? null,
-      quality: it.quality ?? null, name: it.live ? `${it.author} ${stamp()}` : null, minutes: it.minutes ?? null });
+      quality: it.quality ?? null, name: it.live ? `${it.author} ${stamp()}` : it.name ?? null, minutes: it.minutes ?? null });
   } catch (e) {
     fail(it, e);
     pump();
