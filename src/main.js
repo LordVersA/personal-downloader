@@ -392,12 +392,12 @@ pick.addEventListener("submit", (e) => {
 function enqueueInfo(it) {
   if (info._type !== "playlist") enqueue({ ...it, url: infoUrl, title: info.title ?? infoUrl, thumb: info.thumbnail ?? info.thumbnails?.at(-1)?.url });
   else {
-    // each video is its own queue item, saved in a folder named after the playlist
-    const folder = `${dir}${dir.endsWith(SEP) ? "" : SEP}${safeName(info.title)}`;
+    // each video is its own queue item, saved in a folder named after the playlist (search results aren't one)
+    const folder = info.search ? undefined : `${dir}${dir.endsWith(SEP) ? "" : SEP}${safeName(info.title)}`;
     const width = String(pl.entries.length).length;
     enqueue(...info.entries.map((e) => ({
       ...it, url: e.webpage_url ?? e.url, title: e.title ?? e.url, thumb: thumbOf(e), dir: folder,
-      opts: { ...it.opts, prefix: has("number") ? `${String(Number.isInteger(e.playlist_index) ? e.playlist_index : pl.entries.indexOf(e) + 1).padStart(width, "0")} - ` : "" },
+      opts: { ...it.opts, prefix: !info.search && has("number") ? `${String(Number.isInteger(e.playlist_index) ? e.playlist_index : pl.entries.indexOf(e) + 1).padStart(width, "0")} - ` : "" },
     })));
   }
 }
@@ -570,6 +570,12 @@ listen("tauri://drag-drop", ({ payload }) => {
   openTorrent(path);
 });
 let got = 0; // lines the running fetch has sent
+const isSearch = (text) => !/^(magnet:|[a-z][a-z\d+.-]*:\/\/|\/|~|[a-z]:\\)|\.torrent$/i.test(text) && !/^[^\s/]+\.[a-z]{2,}(\/\S*)?$/i.test(text);
+const SOURCES = { yt: "YouTube", sc: "SoundCloud" };
+function runSearch(query, source = "yt") {
+  infoUrl = query;
+  fetchLink(`${source}search20:${query}`, { search: query, source, music: source === "sc" });
+}
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
   const url = form.link.value.trim();
@@ -584,6 +590,8 @@ form.addEventListener("submit", async (e) => {
   try { aria2Options(); } catch (error) { errorEl.textContent = error; errorEl.hidden = false; return; }
   resetProbeLog();
   infoUrl = url;
+  // anything that isn't a link or a file path is a name to search for
+  if (["", "yt-dlp"].includes($("#use").value) && isSearch(url)) return runSearch(url);
   // Direct files, torrents and galleries skip the video probe; the tool selector overrides routing.
   const use = $("#use").value || (await invoke("route", { url }));
   if (use === "N_m3u8DL-RE" || EXTRA.includes(use)) return filePick(url, use);
@@ -901,12 +909,13 @@ const locked = (e) => ["subscriber_only", "premium_only", "needs_auth"].includes
 let pl = null; // the list on screen: { base, tab, title, entries, loading }
 
 function openList(tab) {
-  pl = { ...tab, title: "", entries: [], loading: true };
+  pl = { ...tab, title: tab.search ?? "", entries: [], loading: true };
   info = null;
   pick.dataset.step = "list";
   pick.innerHTML = `
-    <header class="pick-head"><b class="list-title" dir="auto"></b>${pl.music ? "" : `<button class="btn" type="button" data-act="follow">Follow</button>`}${btn("close", "Close", ICON.stop)}</header>
+    <header class="pick-head"><b class="list-title" dir="auto"></b>${pl.music || pl.search ? "" : `<button class="btn" type="button" data-act="follow">Follow</button>`}${btn("close", "Close", ICON.stop)}</header>
     ${pl.tab ? `<nav class="seg">${Object.entries(TABS).map(([t, l]) => `<button type="button" data-tab="${t}" aria-pressed="${t === pl.tab}">${l}</button>`).join("")}</nav>` : ""}
+    ${pl.search ? `<nav class="seg">${Object.entries(SOURCES).map(([s, l]) => `<button type="button" data-source="${s}" aria-pressed="${s === pl.source}">${l}</button>`).join("")}</nav>` : ""}
     <div class="list-bar">
       <input class="search" type="search" name="find" dir="auto" placeholder="Search" aria-label="Search videos" spellcheck="false" />
       <span class="list-status nums"></span>
@@ -917,6 +926,7 @@ function openList(tab) {
     </div>
     <div class="list entries"></div>
     <footer class="pick-foot"><span class="grow"></span><button class="key" type="button" data-act="next"></button></footer>`;
+  pick.querySelector(".list-title").textContent = pl.title;
   pick.hidden = false;
   listCount();
   renderHistory();
@@ -952,9 +962,10 @@ pick.addEventListener("input", (e) => {
   for (const el of pick.querySelectorAll(".entry")) el.hidden = !matches(pl.entries[el.querySelector("input").value]);
 });
 pick.addEventListener("click", (e) => {
-  const t = e.target.closest("[data-tab], [data-act]");
+  const t = e.target.closest("[data-tab], [data-source], [data-act]");
   if (!t || !(pl || pick.dataset.step === "torrent")) return;
   if (t.dataset.tab) return t.dataset.tab !== pl.tab && fetchLink(`${pl.base}/${t.dataset.tab}`, { base: pl.base, tab: t.dataset.tab });
+  if (t.dataset.source) return t.dataset.source !== pl.source && runSearch(pl.search, t.dataset.source);
   const act = t.dataset.act;
   if (act === "stop-list") invoke("cancel", { id: probeId });
   if (act === "follow") follow(t, pl.base ? `${pl.base}/${pl.tab}` : infoUrl);
@@ -965,7 +976,7 @@ pick.addEventListener("click", (e) => {
   if (act === "next") {
     const sel = checked();
     if (pl.loading) invoke("cancel", { id: probeId });
-    info = { _type: "playlist", music: pl.music, title: pl.title || infoUrl, entries: sel, thumbnail: thumbOf(sel[0]), uploader: sel[0].playlist_uploader ?? sel[0].channel, extractor_key: sel[0].ie_key ?? sel[0].extractor_key };
+    info = { _type: "playlist", search: !!pl.search, music: pl.music, title: pl.title || infoUrl, entries: sel, thumbnail: thumbOf(sel[0]), uploader: sel[0].playlist_uploader ?? sel[0].channel, extractor_key: sel[0].ie_key ?? sel[0].extractor_key };
     renderPick();
   }
 });
