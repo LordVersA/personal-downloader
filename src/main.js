@@ -1004,7 +1004,7 @@ function streamName(it) {
 }
 
 async function pump() {
-  if (toolsBusy) return;
+  if (toolsBusy || replacing()) return;
   // live recordings run alongside the one-at-a-time queue
   const full = items.filter((i) => i.status === "active" && !i.live).length >= Number($("#parallel").value);
   const waiting = startAt > Date.now();
@@ -1024,6 +1024,20 @@ async function pump() {
 
 // the backend sends "explanation\nyt-dlp's own message"; show the explanation and keep the detail one glance away
 const errHtml = (e) => String(e).split("\n").map((l, i) => i ? `<small>${esc(l)}</small>` : esc(l)).join("");
+
+function showMessages(head, title, lines) {
+  $("#warn-head").textContent = head;
+  $("#warn-title").textContent = title;
+  $("#warn-list").replaceChildren(...lines.map((w) => Object.assign(document.createElement("li"), { textContent: w, dir: "auto" })));
+  $("#warn").showModal();
+}
+// a failed row's message is cut to one line: clicking it shows all of it
+document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-telegram]")) return goToTelegramSignIn();
+  const meta = e.target.closest(".item.failed .meta");
+  const it = meta && items.find((i) => i.id == meta.closest("[data-id]").dataset.id);
+  if (it) showMessages("Download failed", it.title, String(it.error).split("\n"));
+});
 
 function fail(it, error) {
   error = signedInAnyway(error);
@@ -1049,7 +1063,20 @@ function itemBadges(it) {
   return [...new Set(values.filter(Boolean))].map((value) => `<span class="file-badge">${esc(value)}</span>`).join("") +
     (engine ? `<span class="file-badge engine-tag">${esc(engine)}</span>` : "");
 }
+const needsTelegram = (e) => /sign in to (your )?telegram/i.test(String(e));
+// takes the user to the Sign in button (or to tdl's Download button when it isn't installed) and flashes it
+function goToTelegramSignIn() {
+  show("settings");
+  $("[data-setting=tools]").click();
+  const el = $("#tools-list [data-login]") ?? $("#tools-list [data-tool=tdl]");
+  if (!el) return;
+  el.scrollIntoView({ block: "center", behavior: "smooth" });
+  el.classList.remove("flash");
+  void el.offsetWidth; // restart the animation
+  el.classList.add("flash");
+}
 function metaOf(it) {
+  if (it.status === "failed" && needsTelegram(it.error)) return ["You need to sign in to your Telegram account first.", '<button class="btn" type="button" data-telegram>Sign in</button>'];
   if (it.status === "failed") return [esc(String(it.error).split("\n")[0])];
   if (it.status === "queued") return [it.progress ? `${Math.floor(it.progress)}% · Queued` : "Queued"];
   if (it.status === "paused") return [`${Math.floor(it.progress)}% · Paused`];
@@ -1324,9 +1351,7 @@ function onHistory(e) {
   if (act === "again") again(h);
   if (act === "link") navigator.clipboard.writeText(h.url).catch(() => {});
   if (act === "warnings") {
-    $("#warn-title").textContent = h.title;
-    $("#warn-list").replaceChildren(...h.warnings.map((w) => Object.assign(document.createElement("li"), { textContent: w, dir: "auto" })));
-    $("#warn").showModal();
+    showMessages("Saved with warnings", h.title, h.warnings);
   }
   if (act === "reveal") reveal(h.path);
   if (act === "remove") { history.splice(li.dataset.i, 1); saveHistory(); }
@@ -1507,11 +1532,24 @@ const TOOLS = {
   monolith: ["Saves a web page as one HTML file. Choose it under Download with. This app uses a pinned build.", "Y2Z/monolith", '<path d="M6 3h9l4 4v14H6zM14 3v5h5M9 13h7M9 17h7"/>', "Save pages"],
   ia: ["Downloads the original files of an Internet Archive item.", "jjjake/internetarchive", '<path d="M3 9 12 4l9 5zM5 10v8m5-8v8m4-8v8m5-8v8M3 20h18"/>', "Internet Archive", "internetarchive"],
   hf: ["Downloads models, datasets and spaces from Hugging Face.", "huggingface/huggingface_hub", '<circle cx="12" cy="12" r="9"/><path d="M8 10h.01M16 10h.01M8 14a5 5 0 0 0 8 0"/>', "Models / data", "huggingface"],
-  uv: ["Installs the Python tools (gallery-dl, Streamlink, gdown and others) with a managed Python runtime. Needed to install or update those two tools.", "astral-sh/uv", '<path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10M7 4l9 5"/>', "Python setup"],
+  uv: ["Installs the Python tools (gallery-dl, Streamlink, gdown and others) with a managed Python runtime. Needed to install or update them.", "astral-sh/uv", '<path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10M7 4l9 5"/>', "Python setup"],
 };
 let toolVersions = {};
+let toolSizes = {};
+let telegram = null; // signed-in username ("" when unknown), or null
+let askingTelegram = false; // only one check at a time: the session file can't be opened twice
+const checkTelegram = () => {
+  if (askingTelegram || !toolVersions.tdl || items.some((i) => i.status === "active" && i.tool === "tdl")) return;
+  askingTelegram = true;
+  invoke("tdl_account", { proxy: proxy() })
+    .then((name) => { telegram = name; renderTools(); }, () => {})
+    .finally(() => (askingTelegram = false));
+};
+const installing = new Set(); // tools being installed, updated or removed from Settings
+// replacing or removing a tool that's in use would break the download: the queue waits for those only
+const replacing = () => [...installing].some((n) => toolVersions[n]);
 // What is being prepared: percent per tool (null = size unknown), in the order they were asked for
-const setup = { names: ["yt-dlp", "ffmpeg", "deno", "aria2c"], percent: {}, current: null };
+const setup = { names: ["yt-dlp", "ffmpeg", "deno", "aria2c"], percent: {}, bytes: {}, current: null };
 const setupEl = $("#setup");
 const barHtml = (p) => `<span class="tool-bar${p == null || p >= 100 ? " pulse" : ""}" role="progressbar" aria-valuemin="0" aria-valuemax="100"${p == null ? "" : ` aria-valuenow="${p}"`}><i style="width:${p ?? 100}%"></i></span>`;
 const stateText = (p) => (p == null ? "Installing…" : p >= 100 ? "Unpacking…" : `${p}%`);
@@ -1519,7 +1557,7 @@ function renderSetup() {
   const at = setup.names.indexOf(setup.current);
   setupEl.innerHTML = `<header><b>Preparing tools</b><small>You can download as soon as this finishes.</small></header>` + setup.names.map((name, i) => {
     const active = name === setup.current, done = !active && (i < at || name in setup.percent);
-    return `<div class="setup-row${active ? " active" : done ? " done" : ""}"><span>${esc(name)}</span>${barHtml(active ? setup.percent[name] : done ? 100 : 0).replace(" pulse", active ? " pulse" : "")}<small class="nums">${active ? stateText(setup.percent[name]) : done ? "Ready" : "Waiting"}</small></div>`;
+    return `<div class="setup-row${active ? " active" : done ? " done" : ""}"><span>${esc(name)}</span>${barHtml(active ? setup.percent[name] : done ? 100 : 0).replace(" pulse", active ? " pulse" : "")}<small class="nums">${active ? progressText(setup.percent[name], setup.bytes[name]) : done ? "Ready" : "Waiting"}</small></div>`;
   }).join("");
 }
 function nudgeSetup() {
@@ -1529,19 +1567,29 @@ function nudgeSetup() {
   void setupEl.offsetWidth; // restart the animation
   setupEl.classList.add("shake");
 }
-listen("tool-progress", ({ payload: { name, percent } }) => {
-  if (!toolsBusy) return;
+listen("tool-progress", ({ payload: { name, percent, bytes } }) => {
   if (name === "ffprobe") name = "ffmpeg"; // one install, one row
+  if (installing.has(name)) {
+    setup.percent[name] = percent;
+    setup.bytes[name] = bytes;
+    const cell = $(`#tools-list [data-cell="${name}"]`);
+    if (cell) cell.innerHTML = progressHtml(percent, bytes);
+    return;
+  }
+  if (!toolsBusy) return;
   if (!setup.names.includes(name)) setup.names.splice(Math.max(0, setup.names.indexOf(setup.current)), 0, name);
   setup.current = name;
   setup.percent[name] = percent;
+  setup.bytes[name] = bytes;
   setupEl.hidden = false;
   renderSetup();
   const cell = $(`#tools-list [data-cell="${name}"]`);
-  if (cell?.firstElementChild?.matches(".tool-progress")) cell.innerHTML = progressHtml(percent);
+  if (cell?.firstElementChild?.matches(".tool-progress")) cell.innerHTML = progressHtml(percent, bytes);
   else renderTools();
 });
-const progressHtml = (p) => `<span class="tool-progress">${barHtml(p)}<small class="nums">${stateText(p)}</small></span>`;
+// "42% · 12 / 30 MB" while downloading; Python tools report no progress
+const progressText = (p, b) => (b && p < 100 ? `${p}% · ${(b[0] / 1e6).toFixed(0)} / ${mb(b[1])}` : stateText(p));
+const progressHtml = (p, b) => `<span class="tool-progress">${barHtml(p)}<small class="nums">${progressText(p, b)}</small></span>`;
 function installTools() {
   toolsBusy = true;
   renderTools();
@@ -1569,48 +1617,110 @@ function endSetup() {
   setupEl.hidden = true;
 }
 function renderTools() {
-  $("#tools-update").disabled = toolsBusy;
-  $("#tools-list").innerHTML = Object.entries(TOOLS).map(([name, [description, repo, icon, purpose, label = name]]) => `<tr><th scope="row"><div class="tool-identity"><span class="tool-icon" aria-hidden="true"><svg viewBox="0 0 24 24">${icon}</svg></span><a href="https://github.com/${repo}" class="tool-repo" title="${esc(description)} · github.com/${repo}" aria-label="${esc(label)} repository">${esc(label)}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></a></div></th><td class="nums" title="${esc(toolVersions[name] ?? "")}">${toolVersion(toolVersions[name])}</td><td><span class="tool-help" tabindex="0" aria-describedby="why-${name}">${purpose}<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10h.01"/></svg><span class="tool-tip" id="why-${name}" role="tooltip">${esc(description)}</span></span></td><td data-cell="${name}">${toolsBusy && setup.current === name ? progressHtml(setup.percent[name]) : `<button class="btn" type="button" data-tool="${name}" ${toolsBusy ? "disabled" : ""}>${toolVersions[name] ? "Update" : "Download"}</button>${toolVersions[name] && ["gallery-dl", "streamlink", "N_m3u8DL-RE", ...EXTRA].includes(name) && !(isMac && name === "megatools") ? `<button class="link-btn danger" type="button" data-remove-tool="${name}" ${toolsBusy ? "disabled" : ""}>Remove</button>` : ""}${name === "tdl" ? `<button class="link-btn" type="button" data-login ${toolsBusy ? "disabled" : ""}>Sign in</button>` : ""}`}</td></tr>`).join("");
+  $("#tools-update").disabled = toolsBusy || installing.size > 0;
+  $("#tools-list").innerHTML = Object.entries(TOOLS).map(([name, [description, repo, icon, purpose, label = name]]) => `<tr><th scope="row"><div class="tool-identity"><span class="tool-icon" aria-hidden="true"><svg viewBox="0 0 24 24">${icon}</svg></span><a href="https://github.com/${repo}" class="tool-repo" title="${esc(description)} · github.com/${repo}" aria-label="${esc(label)} repository">${esc(label)}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></a></div></th><td class="nums" title="${esc(toolVersions[name] ?? "")}">${toolVersion(toolVersions[name])}</td><td class="nums">${toolVersions[name] && toolSizes[name] ? mb(toolSizes[name]) : "-"}</td><td><span class="tool-help" tabindex="0" aria-describedby="why-${name}">${name === "tdl" && telegram != null && toolVersions.tdl ? esc(telegram ? `Logged in as @${telegram}` : "Logged in") : purpose}<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10h.01"/></svg><span class="tool-tip" id="why-${name}" role="tooltip">${esc(description)}</span></span></td><td data-cell="${name}">${installing.has(name) || (toolsBusy && setup.current === name) ? progressHtml(setup.percent[name], setup.bytes[name]) : `${name === "tdl" && toolVersions[name] ? `<button class="btn" type="button" ${telegram == null ? "data-login" : "data-logout"} ${toolsBusy ? "disabled" : ""}>${telegram == null ? "Sign in" : "Log out"}</button> ` : ""}<button class="btn" type="button" data-tool="${name}" ${toolsBusy ? "disabled" : ""}>${toolVersions[name] ? "Update" : "Download"}</button>${toolVersions[name] && ["gallery-dl", "streamlink", "N_m3u8DL-RE", ...EXTRA].includes(name) && !(isMac && name === "megatools") ? `<button class="link-btn danger" type="button" data-remove-tool="${name}" ${toolsBusy ? "disabled" : ""}>Remove</button>` : ""}`}</td></tr>`).join("");
 }
 async function refreshTools() {
   toolVersions = await invoke("tool_versions").catch(() => ({}));
+  toolSizes = await invoke("tool_sizes").catch(() => ({}));
   if (ytdlp.version) toolVersions["yt-dlp"] = ytdlp.version;
   renderTools();
+  checkTelegram();
 }
 async function prepareTools(names, remove = false) {
   if (toolsBusy) return;
-  if (items.some((i) => i.status === "active") || fetchBtn.classList.contains("busy") || pl?.loading) {
-    $("#tools-status").textContent = "Wait for downloads and link checks to finish, then update.";
+  names = names.filter((n) => !installing.has(n));
+  if (names.some((n) => toolVersions[n]) && (items.some((i) => i.status === "active") || fetchBtn.classList.contains("busy") || pl?.loading)) {
+    $("#tools-status").textContent = "Wait for downloads and link checks to finish, then update or remove.";
     return;
   }
-  toolsBusy = true;
-  endSetup();
-  if (!remove) setup.names = names.slice();
+  for (const name of names) { installing.add(name); delete setup.percent[name]; delete setup.bytes[name]; }
   renderTools();
-  const errors = [];
-  try {
-    for (const name of names) {
-      $("#tools-status").textContent = `${remove ? "Removing" : "Downloading / updating"} ${name}…`;
+  $("#tools-status").textContent = "";
+  const errors = [], waiting = names.slice();
+  // "update all" runs three at a time; single clicks run side by side
+  await Promise.all([1, 2, 3].map(async () => {
+    for (let name; (name = waiting.shift()); ) {
       try { await invoke(remove ? "remove_tool" : "install_tool", { name, proxy: proxy() }); }
       catch (e) { errors.push(`${name}: ${e}`); }
+      installing.delete(name);
+      await refreshYtdlp();
+      await refreshTools();
+      pump();
     }
-    await refreshYtdlp();
-    await refreshTools();
-    siteNames = [];
-    $("#tools-status").textContent = errors.length ? errors.join(" · ") : remove ? "Tool removed. You can download it again at any time." : "All requested tools are ready.";
-  } finally { toolsBusy = false; endSetup(); renderTools(); pump(); }
+  }));
+  siteNames = [];
+  $("#tools-status").textContent = errors.length ? errors.join(" · ") : remove ? "Tool removed. You can download it again at any time." : "All requested tools are ready.";
+  if (errors.length) showMessages(remove ? "Couldn't remove" : "Couldn't download", "Tools", errors);
 }
+const tgNote = (text) => ($("#tg-note").textContent = text);
+function startTelegramLogin() {
+  $("#tg-qr").hidden = $("#tg-pass").hidden = true;
+  $("#tg-password").value = "";
+  tgNote("Preparing the QR code…");
+  $("#tg-login").showModal();
+  invoke("tdl_login", { proxy: proxy() }).catch((e) => tgNote(String(e)));
+}
+$("#tg-login").addEventListener("close", () => invoke("tdl_login_cancel").then(checkTelegram));
+$("#tg-pass").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const password = $("#tg-password").value;
+  if (!password) return;
+  $("#tg-password").value = "";
+  $("#tg-pass").hidden = true;
+  tgNote("Checking the password…");
+  invoke("tdl_password", { password }).catch((error) => tgNote(String(error)));
+});
+// rows of half blocks, each character two squares high; a block is white
+function drawQr(rows) {
+  const canvas = $("#tg-qr"), size = 5, width = [...rows[0]].length;
+  canvas.width = width * size;
+  canvas.height = rows.length * 2 * size;
+  const g = canvas.getContext("2d");
+  g.fillStyle = "#000";
+  g.fillRect(0, 0, canvas.width, canvas.height);
+  g.fillStyle = "#fff";
+  rows.forEach((row, y) => [...row].forEach((c, x) => {
+    if (c === "█" || c === "▀") g.fillRect(x * size, y * 2 * size, size, size);
+    if (c === "█" || c === "▄") g.fillRect(x * size, (y * 2 + 1) * size, size, size);
+  }));
+  canvas.hidden = false;
+}
+listen("tdl-login", ({ payload: { qr, password, done, error } }) => {
+  if (qr) {
+    drawQr(qr);
+    tgNote("On your phone: Telegram → Settings → Devices → Link Desktop Device, then scan this code.");
+    return;
+  }
+  $("#tg-qr").hidden = true;
+  $("#tg-pass").hidden = !password;
+  if (password) {
+    tgNote("Your account has two-step verification. Enter its password.");
+    $("#tg-password").focus();
+  } else if (error) tgNote(`Couldn't sign in: ${error}`);
+  else {
+    telegram = done;
+    renderTools();
+    tgNote(done ? `Logged in as @${done}.` : "Logged in.");
+  }
+});
+
 $("#tools-list").addEventListener("click", (e) => {
   const repo = e.target.closest(".tool-repo");
   if (repo) { e.preventDefault(); opener.openUrl(repo.href).catch(() => {}); return; }
-  if (e.target.closest("[data-login]")) {
-    invoke("tdl_login", { proxy: proxy() }).then(
-      () => ($("#tools-status").textContent = "Scan the QR code in the terminal window with Telegram: Settings → Devices → Link a device."),
-      (error) => ($("#tools-status").textContent = String(error)),
-    ).then(refreshTools);
+  if (e.target.closest("[data-logout]")) {
+    invoke("tdl_logout").then(
+      () => { telegram = null; renderTools(); $("#tools-status").textContent = "Logged out here. To end the session on Telegram too: Settings → Devices."; },
+      (error) => showMessages("Couldn't log out", "tdl", [String(error)]),
+    );
     return;
   }
-  const name = e.target.closest("[data-tool]")?.dataset.tool;
+  if (e.target.closest("[data-login]")) {
+    startTelegramLogin();
+    return;
+  }
+  let name = e.target.closest("[data-tool]")?.dataset.tool;
+  if (name === "ffprobe") name = "ffmpeg"; // one install provides both
   const removed = e.target.closest("[data-remove-tool]")?.dataset.removeTool;
   if (name || removed) prepareTools([name || removed], !!removed);
 });
@@ -1825,7 +1935,7 @@ checkApp(true);
 // a window left open for days still picks up updates; yt-dlp can't replace itself while a download runs it
 setInterval(() => {
   checkApp(true);
-  if (toolsBusy || !ytdlp.managed || items.some((i) => i.status === "active")) return;
+  if (toolsBusy || installing.size || !ytdlp.managed || items.some((i) => i.status === "active")) return;
   // new downloads wait while yt-dlp is being replaced
   toolsBusy = true;
   checkUpdates().finally(() => { toolsBusy = false; endSetup(); renderTools(); pump(); });

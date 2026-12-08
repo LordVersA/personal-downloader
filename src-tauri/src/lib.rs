@@ -10,7 +10,32 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager, State};
 use velopack::{HttpOptions, UpdateCheck, UpdateInfo, UpdateManager, sources::HttpSource};
 
-static TOOL_CHANGES: Mutex<()> = Mutex::new(());
+// single tools install side by side (shared); first-run setup and updates of everything are exclusive
+static TOOL_CHANGES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+static INSTALLING: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+static UV_FETCH: Mutex<()> = Mutex::new(());
+const BUSY: &str = "Another tool installation is in progress. Try again when it finishes.";
+
+struct Claim(String, #[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+impl Drop for Claim {
+    fn drop(&mut self) {
+        INSTALLING.lock().unwrap().remove(&self.0);
+    }
+}
+// one change at a time per tool
+fn claim(name: &str) -> Result<Claim, String> {
+    let name = if name == "ffprobe" { "ffmpeg" } else { name };
+    let shared = TOOL_CHANGES.try_read().map_err(|_| BUSY)?;
+    if !INSTALLING.lock().unwrap().insert(name.to_string()) {
+        return Err(BUSY.into());
+    }
+    Ok(Claim(name.to_string(), shared))
+}
+// several Python tools may need uv at once: fetch it only once
+fn need_uv(dir: &Path) -> Result<(), String> {
+    let _one = UV_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+    if dir.join(exe("uv")).exists() { Ok(()) } else { fetch_uv(dir) }
+}
 static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 
 // The app's proxy for tool downloads, set by the command that starts them
@@ -40,8 +65,11 @@ fn retry<T>(mut work: impl FnMut() -> Result<T, String>) -> Result<T, String> {
 
 // Setup progress for the UI; a null percent means the size is unknown
 fn tool_progress(name: &str, percent: Option<u64>) {
+    tool_bytes(name, percent, None);
+}
+fn tool_bytes(name: &str, percent: Option<u64>, bytes: Option<(u64, u64)>) {
     if let Some(app) = APP.get() {
-        let _ = app.emit("tool-progress", json!({"name": name, "percent": percent}));
+        let _ = app.emit("tool-progress", json!({"name": name, "percent": percent, "bytes": bytes}));
     }
 }
 
@@ -59,7 +87,7 @@ fn read_tool(res: &mut ureq::http::Response<ureq::Body>, name: &str) -> std::io:
         let percent = total.map(|t| (data.len() as u64 * 100 / t).min(100));
         if percent != last {
             last = percent;
-            tool_progress(name, percent);
+            tool_bytes(name, percent, total.map(|t| (data.len() as u64, t)));
         }
     }
 }
@@ -466,6 +494,23 @@ fn extra_command(app: &AppHandle, name: &str, url: &str, into: &Path, proxy: &st
     Ok(cmd)
 }
 
+// Disk space of each installed tool (Python tools without the runtime they share)
+#[tauri::command]
+async fn tool_sizes(app: AppHandle) -> Value {
+    let bin = bin_dir(&app);
+    let file = |n: &str| std::fs::symlink_metadata(bin.join(exe(n))).map(|m| m.len()).unwrap_or(0);
+    let mut out = json!({"yt-dlp": folder_size(&bin.join("yt-dlp-app")), "uv": file("uv") + file("uvx")});
+    for name in ["ffmpeg", "ffprobe", "deno", "aria2c"].into_iter().chain(BINARIES.iter().copied()) {
+        out[name] = json!(file(name));
+    }
+    if let Ok(data) = app.path().app_data_dir() {
+        for name in UV_TOOLS {
+            out[name] = json!(folder_size(&data.join("uv/tools").join(package(name).replace('_', "-"))));
+        }
+    }
+    out
+}
+
 fn folder_size(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
         .into_iter()
@@ -537,7 +582,7 @@ fn extra_download(app: &AppHandle, id: u32, name: &str, url: &str, dir: &str, pr
                     Some(Ok((path.to_string_lossy().into_owned(), warnings)))
                 }
                 Some(Err(e)) if name == "tdl" && e.to_lowercase().contains("auth") => {
-                    Some(Err(format!("Sign in to Telegram first: Settings → Tools → tdl → Sign in.\n{e}")))
+                    Some(Err(format!("You need to sign in to your Telegram account first: Settings → Tools → tdl → Sign in.\n{e}")))
                 }
                 other => other,
             })
@@ -549,29 +594,147 @@ fn extra_download(app: &AppHandle, id: u32, name: &str, url: &str, dir: &str, pr
     Ok(())
 }
 
-// Telegram sign-in shows a QR code and may ask for a password, so it runs in a terminal window
+// `tdl login` needs a real terminal, so it runs in a hidden one: the QR code and the 2FA prompt show up in the app
+type Login = (Box<dyn std::io::Write + Send>, Box<dyn portable_pty::ChildKiller + Send + Sync>);
+static LOGIN: Mutex<Option<Login>> = Mutex::new(None);
+
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            // drop escape sequences: ESC [ … letter
+            '\u{1b}' => drop(chars.by_ref().skip(1).find(|c| c.is_ascii_alphabetic())),
+            '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+// The last complete QR code in the terminal output: half-block rows, half as many as they are wide
+fn qr_block(text: &str) -> Option<Vec<String>> {
+    let (mut rows, mut found) = (Vec::<&str>::new(), None);
+    for line in text.lines() {
+        let width = line.chars().count();
+        let qr = width >= 21 && line.chars().all(|c| matches!(c, '█' | '▀' | '▄' | ' ')) && !line.trim().is_empty();
+        if !qr || rows.first().is_some_and(|r| r.chars().count() != width) {
+            rows.clear();
+        }
+        if qr {
+            rows.push(line);
+            if rows.len() == width.div_ceil(2) {
+                found = Some(rows.drain(..).map(str::to_string).collect());
+            }
+        }
+    }
+    found
+}
+
 #[tauri::command]
 async fn tdl_login(app: AppHandle, proxy: String) -> Result<(), String> {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
     let tdl = ensure_tool(&app, "tdl", &proxy)?;
-    let mut args = vec!["--storage".to_string(), tdl_storage(&app)?];
+    tdl_login_cancel();
+    let pair = native_pty_system().openpty(PtySize { rows: 100, cols: 200, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
+    let mut cmd = CommandBuilder::new(tdl);
+    cmd.args(["--storage", &tdl_storage(&app)?]);
     if !proxy.is_empty() {
-        args.extend(["--proxy".to_string(), proxy]);
+        cmd.args(["--proxy", &proxy]);
     }
-    args.extend(["login", "-T", "qr"].map(String::from));
-    #[cfg(windows)]
-    let started = Command::new("cmd").args(["/c", "start", "Telegram sign-in", "cmd", "/k"]).arg(&tdl).args(&args).status();
-    #[cfg(target_os = "macos")]
-    let started = {
-        let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
-        let line = std::iter::once(tdl.to_string_lossy().into_owned()).chain(args).map(|a| quote(&a)).collect::<Vec<_>>().join(" ");
-        let dir = bin_dir(&app);
-        // removes itself first: the line can hold the proxy password
-        put(&dir, "tdl-login.command", format!("#!/bin/sh\nrm -- \"$0\"\nclear\n{line}\n").as_bytes())?;
-        Command::new("open").arg(dir.join("tdl-login.command")).status()
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let started = Command::new("x-terminal-emulator").arg("-e").arg(&tdl).args(&args).status();
-    if started.is_ok_and(|s| s.success()) { Ok(()) } else { Err("Couldn't open a terminal for the sign-in.".into()) }
+    cmd.args(["login", "-T", "qr"]);
+    let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+    *LOGIN.lock().unwrap() = Some((pair.master.take_writer().map_err(|e| e.to_string())?, child.clone_killer()));
+    let account = app.path().app_data_dir().map_err(|e| e.to_string())?.join("tdl/account.txt");
+    std::thread::spawn(move || {
+        let _master = pair.master; // the terminal closes when this is dropped
+        let (mut all, mut shown, mut asked, mut buf) = (Vec::new(), None, false, [0; 4096]);
+        while let Ok(n @ 1..) = reader.read(&mut buf) {
+            all.extend_from_slice(&buf[..n]);
+            // the prompt library asks where the cursor is and waits for the answer
+            if buf[..n].windows(4).any(|w| w == b"\x1b[6n")
+                && let Some((writer, _)) = LOGIN.lock().unwrap().as_mut()
+            {
+                let _ = writer.write_all(b"\x1b[1;1R");
+            }
+            let text = plain(&String::from_utf8_lossy(&all));
+            let qr = qr_block(&text);
+            if qr.is_some() && qr != shown {
+                shown = qr;
+                let _ = app.emit("tdl-login", json!({"qr": shown}));
+            }
+            if !asked && text.contains("2FA Password") {
+                asked = true;
+                let _ = app.emit("tdl-login", json!({"password": true}));
+            }
+        }
+        let _ = child.wait();
+        // cancelled logins have nothing to report
+        if LOGIN.lock().unwrap().take().is_none() {
+            return;
+        }
+        let text = plain(&String::from_utf8_lossy(&all));
+        let ev = match text.split_once("Username: ") {
+            Some((_, rest)) => {
+                let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                let _ = std::fs::write(&account, &name);
+                json!({"done": name})
+            }
+            None => json!({"error": last_error(&text)}),
+        };
+        let _ = app.emit("tdl-login", ev);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn tdl_password(password: String) -> Result<(), String> {
+    match LOGIN.lock().unwrap().as_mut() {
+        Some((writer, _)) => writer.write_all(format!("{password}\r").as_bytes()).map_err(|e| e.to_string()),
+        None => Err("The sign-in has ended. Start it again.".into()),
+    }
+}
+
+#[tauri::command]
+fn tdl_login_cancel() {
+    if let Some((_, mut killer)) = LOGIN.lock().unwrap().take() {
+        let _ = killer.kill();
+    }
+}
+
+// Some(username, possibly empty) when signed in. Asks Telegram, since a session file alone proves nothing.
+#[tauri::command]
+async fn tdl_account(app: AppHandle, proxy: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let bin = bin_dir(&app).join(exe("tdl"));
+        if !bin.exists() || !data.join("tdl").exists() {
+            return Ok(None);
+        }
+        let mut cmd = tool(&app, bin);
+        cmd.arg("--storage").arg(tdl_storage(&app)?).args(["--reconnect-timeout", "20s"]);
+        if !proxy.is_empty() {
+            cmd.args(["--proxy", &proxy]);
+        }
+        let out = cmd.args(["chat", "ls", "-f", "false", "-o", "json"]).output().map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(Some(std::fs::read_to_string(data.join("tdl/account.txt")).unwrap_or_default().trim().to_string()));
+        }
+        let error = String::from_utf8_lossy(&out.stderr);
+        if error.contains("not authorized") { Ok(None) } else { Err(last_error(&error)) }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// forgets the session on this computer
+#[tauri::command]
+async fn tdl_logout(app: AppHandle) -> Result<(), String> {
+    let _guard = claim("tdl")?;
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("tdl");
+    std::fs::remove_dir_all(dir).map_err(|e| e.to_string())
 }
 
 // uv installs and runs the Python tools (gallery-dl, streamlink) with a Python of its own
@@ -626,7 +789,12 @@ fn uv_run(app: &AppHandle, proxy: &str, args: &[&str]) -> Result<(), String> {
 // Tool installs share a lock so first use and Settings cannot replace the same binary at once.
 fn ensure_tool(app: &AppHandle, name: &str, proxy: &str) -> Result<PathBuf, String> {
     let exe_path = bin_dir(app).join(exe(name));
-    if exe_path.exists() {
+    // 1.2.0 installed Hugging Face without socksio: reinstall it once
+    let outdated = name == "hf"
+        && app.path().app_data_dir().ok().is_some_and(|d| {
+            std::fs::read_to_string(d.join("uv/tools/huggingface-hub/uv-receipt.toml")).is_ok_and(|r| !r.contains("socksio"))
+        });
+    if exe_path.exists() && !outdated {
         return Ok(exe_path);
     }
     if name == "megatools"
@@ -635,7 +803,7 @@ fn ensure_tool(app: &AppHandle, name: &str, proxy: &str) -> Result<PathBuf, Stri
     {
         return Ok(found);
     }
-    let _guard = TOOL_CHANGES.try_lock().map_err(|_| "Another tool installation is in progress. Try again when it finishes.")?;
+    let _guard = claim(name)?;
     std::fs::create_dir_all(bin_dir(app)).map_err(|e| e.to_string())?;
     use_proxy(proxy);
     let what = match name {
@@ -651,18 +819,16 @@ fn ensure_tool(app: &AppHandle, name: &str, proxy: &str) -> Result<PathBuf, Stri
     if !UV_TOOLS.contains(&name) {
         return Err("Unknown tool".into());
     }
-    if !bin_dir(app).join(exe("uv")).exists() {
-        fetch_uv(&bin_dir(app))?;
-    }
-    // pysocks lets the tool use a SOCKS proxy
+    need_uv(&bin_dir(app))?;
+    // SOCKS proxies need pysocks (requests) or socksio (httpx, which Hugging Face uses)
     tool_progress(name, None);
-    uv_run(app, proxy, &["tool", "install", "--force", package(name), "--with", "pysocks"])?;
+    uv_run(app, proxy, &["tool", "install", "--force", package(name), "--with", "pysocks", "--with", "socksio"])?;
     if exe_path.exists() { Ok(exe_path) } else { Err(format!("Couldn't install {name}")) }
 }
 
 #[tauri::command]
 async fn remove_tool(app: AppHandle, name: String) -> Result<(), String> {
-    let _guard = TOOL_CHANGES.try_lock().map_err(|_| "Another tool installation is in progress. Try again when it finishes.")?;
+    let _guard = claim(&name)?;
     if BINARIES.contains(&name.as_str()) {
         return std::fs::remove_file(bin_dir(&app).join(exe(&name))).map_err(|e| e.to_string());
     }
@@ -675,7 +841,7 @@ async fn remove_tool(app: AppHandle, name: String) -> Result<(), String> {
 // The app ships without yt-dlp, ffmpeg, deno and aria2c; fetch whichever are missing on first launch
 #[tauri::command]
 async fn install_tools(app: AppHandle, proxy: String) -> Result<(), String> {
-    let _guard = TOOL_CHANGES.try_lock().map_err(|_| "Another tool installation is in progress. Try again when it finishes.")?;
+    let _guard = TOOL_CHANGES.try_write().map_err(|_| BUSY)?;
     use_proxy(&proxy);
     let dir = bin_dir(&app);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -732,8 +898,12 @@ async fn tool_versions(app: AppHandle) -> Value {
 // Each tool can be prepared before its first use; native tools use the existing verified builds.
 #[tauri::command]
 async fn install_tool(app: AppHandle, name: String, proxy: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || install_one(app, name, proxy)).await.map_err(|e| e.to_string())?
+}
+
+fn install_one(app: AppHandle, name: String, proxy: String) -> Result<String, String> {
     use_proxy(&proxy);
-    let _guard = TOOL_CHANGES.try_lock().map_err(|_| "Another tool installation is in progress. Try again when it finishes.")?;
+    let _guard = claim(&name)?;
     let dir = bin_dir(&app);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     match name.as_str() {
@@ -741,14 +911,15 @@ async fn install_tool(app: AppHandle, name: String, proxy: String) -> Result<Str
         "ffmpeg" | "ffprobe" => fetch_ffmpeg(&dir)?,
         "deno" => fetch_deno(&dir)?,
         "aria2c" => fetch_aria2(&dir)?,
-        "uv" => fetch_uv(&dir)?,
+        "uv" => {
+            let _one = UV_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+            fetch_uv(&dir)?
+        }
         n if BINARIES.contains(&n) => fetch_binary(n, &dir)?,
         n if UV_TOOLS.contains(&n) => {
-            if !dir.join(exe("uv")).exists() {
-                fetch_uv(&dir)?;
-            }
+            need_uv(&dir)?;
             tool_progress(n, None);
-            uv_run(&app, &proxy, &["tool", "install", "--force", "--upgrade", package(n), "--with", "pysocks"])?;
+            uv_run(&app, &proxy, &["tool", "install", "--force", "--upgrade", package(n), "--with", "pysocks", "--with", "socksio"])?;
         }
         _ => return Err("Unknown tool".into()),
     }
@@ -1931,6 +2102,8 @@ fn last_error(stderr: &str) -> String {
         .lines()
         .rev()
         .find_map(|l| l.strip_prefix("ERROR:"))
+        // Hugging Face ends with a hint, below the line that says what went wrong
+        .or_else(|| stderr.lines().rev().find_map(|l| l.strip_prefix("Error:")))
         .or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty()))
         .unwrap_or("yt-dlp stopped without saying why")
         .trim();
@@ -2304,7 +2477,7 @@ fn ytdlp_out(app: &AppHandle, args: &[&str]) -> Result<String, String> {
 #[tauri::command]
 async fn update_ytdlp(app: AppHandle, proxy: String) -> Result<String, String> {
     use_proxy(&proxy);
-    let _guard = TOOL_CHANGES.try_lock().map_err(|_| "Another tool installation is in progress. Try again when it finishes.")?;
+    let _guard = TOOL_CHANGES.try_write().map_err(|_| BUSY)?;
     use ureq::ResponseExt;
     let res = agent()?.get("https://github.com/yt-dlp/yt-dlp/releases/latest").call().map_err(|e| e.to_string())?;
     let latest = res.get_uri().path().rsplit('/').next().unwrap_or_default().to_string();
@@ -2485,7 +2658,7 @@ async fn ytdlp_info(app: AppHandle) -> Result<Value, String> {
 // Download the standalone yt-dlp into the app data dir; from then on the app uses it instead of PATH
 #[tauri::command]
 async fn install_ytdlp(app: AppHandle) -> Result<String, String> {
-    let _guard = TOOL_CHANGES.try_lock().map_err(|_| "Another tool installation is in progress. Try again when it finishes.")?;
+    let _guard = TOOL_CHANGES.try_write().map_err(|_| BUSY)?;
     fetch_ytdlp(&bin_dir(&app)).map_err(|e| format!("Couldn't download yt-dlp: {e}"))?;
     ytdlp_out(&app, &["--version"]).map(|v| format!("yt-dlp {v} installed"))
 }
@@ -2580,6 +2753,11 @@ pub fn run() {
             quit,
             autostart,
             tdl_login,
+            tdl_account,
+            tdl_logout,
+            tdl_password,
+            tdl_login_cancel,
+            tool_sizes,
             update_ytdlp,
             ytdlp_info,
             install_ytdlp,
@@ -2623,6 +2801,14 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_login_qr() {
+        let row = "█".repeat(21);
+        let text = format!("Scan\r\n{}\u{1b}[11A", format!("{row}\r\n").repeat(11));
+        assert_eq!(qr_block(&plain(&text)).unwrap().len(), 11);
+        assert!(qr_block(&row).is_none());
+    }
 
     #[test]
     fn routes_extra_sources() {

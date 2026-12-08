@@ -106,7 +106,7 @@
       </section><section data-settings="tools" aria-label="Download tools" hidden>
       <div class="group card">
         <div class="tools-controls"><button class="link-btn" type="button" id="sites-btn">Supported sites ↗</button><button class="btn primary" type="button" id="tools-update">Download / update all</button></div>
-        <div class="table-scroll"><table class="tools-table"><thead><tr><th scope="col">Tool</th><th scope="col">Version</th><th scope="col">Why needed</th><th scope="col">Action</th></tr></thead><tbody id="tools-list"></tbody></table></div>
+        <div class="table-scroll"><table class="tools-table"><thead><tr><th scope="col">Tool</th><th scope="col">Version</th><th scope="col">Size</th><th scope="col">Why needed</th><th scope="col">Action</th></tr></thead><tbody id="tools-list"></tbody></table></div>
         <div class="tools-notes"><small id="status" aria-live="polite"></small><small id="tools-status" aria-live="polite"></small></div>
       </div>
       </section><section data-settings="aria2" aria-label="aria2c settings" hidden><form class="aria-settings" id="aria-settings"><div class="aria-settings-bar"><small>Changes save automatically · used by new downloads</small><button class="link-btn" type="button" id="aria-reset">Reset defaults</button></div><div id="aria-fields"></div><p class="section-note aria-note">Defaults work well for most downloads. Hover or focus an info icon for help. Torrent peers can see your IP; seeding stops when complete.</p><p class="error" id="aria-error" role="alert" hidden></p></form></section><section data-settings="about" aria-label="About the app" hidden>
@@ -137,6 +137,13 @@
       <p class="ask-note" id="warn-title" dir="auto"></p>
       <ul id="warn-list"></ul>
       <form class="ask-row" method="dialog"><span class="grow"></span><button class="btn primary">Close</button></form>
+    </dialog>
+    <dialog class="card ask" id="tg-login" aria-labelledby="tg-head">
+      <h2 id="tg-head">Sign in to Telegram</h2>
+      <p class="ask-note" id="tg-note" aria-live="polite"></p>
+      <canvas id="tg-qr" aria-label="Sign-in QR code" hidden></canvas>
+      <form id="tg-pass" hidden><input id="tg-password" type="password" placeholder="Password" aria-label="Two-step verification password" autocomplete="off" /><button class="btn primary">Sign in</button></form>
+      <form class="ask-row" method="dialog"><span class="grow"></span><button class="btn">Close</button></form>
     </dialog>
     <dialog class="card ask" id="cookie-ask">
       <h2>Sign-in needed</h2>
