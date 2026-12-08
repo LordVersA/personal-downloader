@@ -390,10 +390,11 @@ fn hf_args(segs: &[&str]) -> Option<Vec<String>> {
         "docs" | "blog" | "papers" | "collections" | "learn" | "models" | "pricing" | "settings" => return None,
         _ => ("model", segs),
     };
-    let [owner, name, tail @ ..] = rest else { return None };
-    if owner.starts_with('-') {
+    // no part of a link may be read as an option by the tool
+    if rest.iter().any(|s| s.starts_with('-')) {
         return None;
     }
+    let [owner, name, tail @ ..] = rest else { return None };
     let mut args = vec![format!("{owner}/{name}")];
     if let [page @ ("resolve" | "blob" | "tree"), revision, file @ ..] = tail {
         if *page != "tree" && !file.is_empty() {
@@ -443,7 +444,10 @@ fn extra_command(app: &AppHandle, name: &str, url: &str, into: &Path, proxy: &st
             cmd.arg("-o").arg(into.join(format!("{page}.html"))).arg("--").arg(url);
         }
         "ia" => {
-            let item = segs.get(1).filter(|i| !i.starts_with('-')).ok_or("Paste an archive.org item link (archive.org/details/…).")?;
+            let item = segs
+                .get(1)
+                .filter(|_| !segs.iter().any(|s| s.starts_with('-')))
+                .ok_or("Paste an archive.org item link (archive.org/details/…).")?;
             // the uploaded files only, not every converted copy
             cmd.args(["download", item]);
             match segs.get(2..) {
@@ -2633,6 +2637,7 @@ mod tests {
         ] {
             assert_eq!(route(url.into()), tool, "{url}");
         }
+        assert!(hf_args(&["o", "n", "resolve", "main", "--token=x"]).is_none());
         assert_eq!(
             hf_args(&["datasets", "o", "n", "resolve", "main", "a", "b.json"]).unwrap(),
             ["o/n", "a/b.json", "--revision=main", "--repo-type=dataset"]
