@@ -40,13 +40,12 @@ Three tabs in a segmented control centred in the 52px toolbar (macOS traffic lig
 ```
           [ Download | Library 37% | Settings ]
  ┌───────────────────────────────────────────────┐
- │ Paste a link                        [ Fetch ] │  pasting a URL fetches at once
+ │ Paste a link                        [ Find download ] │  pasting a URL fetches at once
  └───────────────────────────────────────────────┘
  ┌───────────────────────────────────────────────┐
  │ ↓ Title                      1 of 2 · 37%   › │  strip → Library; "Saved · Show in Finder" 6 s after
  └───────────────────────────────────────────────┘
- Recent                                See all ›     last 3; empty state hint on first run
- after Fetch, the picker card replaces Recent:
+ after Find download, the picker card appears below:
  ┌───────────────────────────────────────────────┐
  │ ▭▭▭  Title (2 lines) · uploader · 1:02:05   ✕ │
  │ VIDEO  ◉ Best  1080p60 · vp9          310 MB │  one row per height
@@ -65,6 +64,10 @@ Three tabs in a segmented control centred in the 52px toolbar (macOS traffic lig
 - **Supported sources:** one searchable directory merges site capabilities across tools. Category filters cover video/audio, images, live streams and files/torrents. Each row shows source type and tool badges. Only the results list scrolls; the dialog locks background scrolling. Gallery/live documentation links remain in the footer.
 - **Activity log:** fixed-height rolling preview moves new lines upward, fading and slightly blurring older lines at the top. Show all expands a selectable scroll box that follows output only while the reader is at the bottom. Retains the latest 2,000 lines per link; output remains available after fetching completes.
 - Options remember the last choice, including subtitle languages, which are pre-selected when a video has them.
+- The last quality is remembered. Unfinished downloads return paused on the next launch; queued ones can be moved up. Clear history and Cancel all need a second click.
+- A link or .torrent file can be dropped on the window. Fetching has a Cancel button; errors offer Try again and Copy.
+- **Menu bar / tray panel:** 340×420, borderless; Download and Library tabs, then Open app and Quit. It asks for quality each time unless one is fixed under Advanced, and hides when it loses focus. The icon is the drop and arc alone, in one colour.
+- **Following** lists watched channels and playlists on the Download page; a copied link is offered there too.
 - The Library tab shows the active percent, or a red dot when something failed. An OS notification fires on finish/fail when the window isn't focused.
 
 ## Controls

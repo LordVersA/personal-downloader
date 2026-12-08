@@ -11,6 +11,58 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use velopack::{HttpOptions, UpdateCheck, UpdateInfo, UpdateManager, sources::HttpSource};
 
 static TOOL_CHANGES: Mutex<()> = Mutex::new(());
+static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
+// The app's proxy for tool downloads, set by the command that starts them
+static PROXY: Mutex<String> = Mutex::new(String::new());
+
+fn use_proxy(proxy: &str) {
+    *PROXY.lock().unwrap() = proxy.to_string();
+}
+
+// ureq has no idle timeout, so a stalled body is cut off after 15 minutes
+fn agent() -> Result<ureq::Agent, String> {
+    let proxy = PROXY.lock().unwrap().clone();
+    let proxy =
+        if proxy.is_empty() { ureq::Proxy::try_from_env() } else { Some(ureq::Proxy::new(&proxy).map_err(|e| format!("Bad proxy: {e}"))?) };
+    Ok(ureq::Agent::config_builder()
+        .proxy(proxy)
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_recv_body(Some(Duration::from_secs(900)))
+        .build()
+        .into())
+}
+
+fn retry<T>(mut work: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    work().or_else(|_| work()).or_else(|_| work())
+}
+
+// Setup progress for the UI; a null percent means the size is unknown
+fn tool_progress(name: &str, percent: Option<u64>) {
+    if let Some(app) = APP.get() {
+        let _ = app.emit("tool-progress", json!({"name": name, "percent": percent}));
+    }
+}
+
+fn read_tool(res: &mut ureq::http::Response<ureq::Body>, name: &str) -> std::io::Result<Vec<u8>> {
+    let total = res.body().content_length().filter(|n| *n > 0);
+    let mut reader = res.body_mut().with_config().limit(1 << 30).reader();
+    let (mut data, mut buf, mut last) = (Vec::new(), [0; 65536], None);
+    tool_progress(name, total.map(|_| 0));
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(data);
+        }
+        data.extend_from_slice(&buf[..n]);
+        let percent = total.map(|t| (data.len() as u64 * 100 / t).min(100));
+        if percent != last {
+            last = percent;
+            tool_progress(name, percent);
+        }
+    }
+}
 
 const REPO: &str = "https://github.com/LordVersA/personal-downloader";
 
@@ -33,7 +85,7 @@ fn exe(name: &str) -> String {
 }
 
 fn text(url: &str) -> Result<String, String> {
-    ureq::get(url).call().and_then(|mut r| r.body_mut().read_to_string()).map_err(|e| format!("{url}: {e}"))
+    agent()?.get(url).call().and_then(|mut r| r.body_mut().read_to_string()).map_err(|e| format!("{url}: {e}"))
 }
 
 // First 64-hex token on the line naming `file` (any line when `file` is empty); covers `sha256sum` and PowerShell output
@@ -46,12 +98,16 @@ fn sha_in(sums: &str, file: &str) -> Option<String> {
 }
 
 // Download `url`, and fail on a missing or mismatched SHA-256; `sums` gets the URL after redirects
-fn fetch(url: &str, sums: impl FnOnce(&str) -> String, file: &str) -> Result<Vec<u8>, String> {
+fn fetch(name: &str, url: &str, sums: impl FnOnce(&str) -> String, file: &str) -> Result<Vec<u8>, String> {
     use sha2::Digest;
     use ureq::ResponseExt;
-    let mut res = ureq::get(url).call().map_err(|e| format!("{url}: {e}"))?;
-    let sums_url = sums(&res.get_uri().to_string());
-    let data = res.body_mut().with_config().limit(1 << 30).read_to_vec().map_err(|e| format!("{url}: {e}"))?;
+    let (sums_url, data) = retry(|| {
+        let mut res = agent()?.get(url).call().map_err(|e| format!("{url}: {e}"))?;
+        let final_url = res.get_uri().to_string();
+        let data = read_tool(&mut res, name).map_err(|e| format!("{url}: {e}"))?;
+        Ok((final_url, data))
+    })?;
+    let sums_url = sums(&sums_url);
     match sha_in(&text(&sums_url)?, file) {
         Some(want) if want == format!("{:x}", sha2::Sha256::digest(&data)) => Ok(data),
         _ => Err(format!("checksum mismatch: {url}")),
@@ -92,12 +148,12 @@ fn fetch_ffmpeg(dir: &std::path::Path) -> Result<(), String> {
         for t in ["ffmpeg", "ffprobe"] {
             // the "latest" link redirects to a versioned file whose .sha256 sits next to it
             let url = format!("https://ffmpeg.martin-riedl.de/redirect/latest/macos/{arch}/snapshot/{t}.zip");
-            unzip(dir, fetch(&url, |u| format!("{u}.sha256"), "")?, &names)?;
+            unzip(dir, fetch(t, &url, |u| format!("{u}.sha256"), "")?, &names)?;
         }
         return Ok(());
     }
     let file = if cfg!(windows) { "ffmpeg-master-latest-win64-gpl.zip" } else { "ffmpeg-master-latest-linux64-gpl.tar.xz" };
-    let data = fetch(&format!("{FFBUILDS}/{file}"), |_| format!("{FFBUILDS}/checksums.sha256"), file)?;
+    let data = fetch("ffmpeg", &format!("{FFBUILDS}/{file}"), |_| format!("{FFBUILDS}/checksums.sha256"), file)?;
     if cfg!(windows) {
         return unzip(dir, data, &names);
     }
@@ -127,7 +183,7 @@ fn fetch_deno(dir: &std::path::Path) -> Result<(), String> {
         "x86_64-unknown-linux-gnu"
     };
     let url = format!("https://github.com/denoland/deno/releases/latest/download/deno-{target}.zip");
-    unzip(dir, fetch(&url, |_| format!("{url}.sha256sum"), "")?, &[exe("deno")])
+    unzip(dir, fetch("deno", &url, |_| format!("{url}.sha256sum"), "")?, &[exe("deno")])
 }
 
 // aria2 publishes no macOS build and no checksums, so .github/workflows/aria2.yml builds and mirrors 1.37.0 into this repo
@@ -142,7 +198,7 @@ fn fetch_aria2(dir: &std::path::Path) -> Result<(), String> {
         "aria2c-linux-x86_64.zip"
     };
     let base = format!("{REPO}/releases/download/aria2-1.37.0");
-    unzip(dir, fetch(&format!("{base}/{file}"), |_| format!("{base}/SHA2-256SUMS"), file)?, &[exe("aria2c")])
+    unzip(dir, fetch("aria2c", &format!("{base}/{file}"), |_| format!("{base}/SHA2-256SUMS"), file)?, &[exe("aria2c")])
 }
 
 const NM3U8: &str = "N_m3u8DL-RE";
@@ -178,14 +234,10 @@ fn fetch_nm3u8(dir: &Path) -> Result<(), String> {
         _ => return Err("Unsupported platform".into()),
     };
     let url = format!("https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.6.0-beta/{file}");
-    let data = ureq::get(&url)
-        .call()
-        .map_err(|e| e.to_string())?
-        .body_mut()
-        .with_config()
-        .limit(1 << 28)
-        .read_to_vec()
-        .map_err(|e| e.to_string())?;
+    let data = retry(|| {
+        let mut res = agent()?.get(&url).call().map_err(|e| e.to_string())?;
+        read_tool(&mut res, NM3U8).map_err(|e| e.to_string())
+    })?;
     if format!("{:x}", sha2::Sha256::digest(&data)) != sha {
         return Err("N_m3u8DL-RE checksum mismatch".into());
     }
@@ -205,6 +257,319 @@ fn fetch_nm3u8(dir: &Path) -> Result<(), String> {
     if dir.join(exe(NM3U8)).exists() { Ok(()) } else { Err("Missing N_m3u8DL-RE binary".into()) }
 }
 
+// More sources, each with its own tool. monolith, tdl and megatools are pinned release builds; the rest come through uv
+const EXTRA: &[&str] = &["gdown", "megatools", "tdl", "monolith", "ia", "hf"];
+const BINARIES: &[&str] = &["monolith", "tdl", "megatools", NM3U8];
+
+// The PyPI package behind a command
+fn package(name: &str) -> &str {
+    match name {
+        "ia" => "internetarchive",
+        "hf" => "huggingface_hub",
+        n => n,
+    }
+}
+
+fn pinned(name: &str, url: &str, sha: &str) -> Result<Vec<u8>, String> {
+    use sha2::Digest;
+    let data = retry(|| {
+        let mut res = agent()?.get(url).call().map_err(|e| format!("{url}: {e}"))?;
+        read_tool(&mut res, name).map_err(|e| format!("{url}: {e}"))
+    })?;
+    if format!("{:x}", sha2::Sha256::digest(&data)) == sha { Ok(data) } else { Err(format!("checksum mismatch: {url}")) }
+}
+
+// Writes the file called `member` from a .tar.gz into `dir`
+fn untar(dir: &Path, data: &[u8], member: &str, name: &str) -> Result<(), String> {
+    let tmp = dir.join(format!("{name}.tar.gz"));
+    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    let out = Command::new("tar").arg("-xOzf").arg(&tmp).arg(member).output();
+    let _ = std::fs::remove_file(tmp);
+    let out = out.map_err(|e| e.to_string())?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err(format!("Couldn't unpack {name}"));
+    }
+    put(dir, name, &out.stdout)
+}
+
+fn fetch_monolith(dir: &Path) -> Result<(), String> {
+    let arm = cfg!(target_arch = "aarch64");
+    let (file, sha) = if cfg!(windows) {
+        ("monolith-cli.exe", "ed21a1062e3c07f4bed05e4bfccaa872aa2a36ac07aa0eb0de807ea956953eed")
+    } else if cfg!(target_os = "macos") && arm {
+        ("monolith-cli-macos-aarch64-apple-darwin", "2dc89a796d9c6932e7c7c7a6d58011ec7d99b9c6f454619283664e2aeb0148a9")
+    } else if cfg!(target_os = "macos") {
+        ("monolith-cli-macos-x86_64-apple-darwin", "fcb8261e2ab45ab047bf05336cc7f5cfc472afb2d821be1e309d630b676f891c")
+    } else if arm {
+        ("monolith-cli-linux-aarch64", "1933940d489c730e8a665dd81681bc6f3f4f3c6265dc3b3066765503626d0389")
+    } else {
+        ("monolith-cli-linux-x86_64", "5d6db497e19b51db0c95362b41c966d2e4b18ecd415795f7ac2d324fd5adbcf6")
+    };
+    let data = pinned("monolith", &format!("https://github.com/Y2Z/monolith/releases/download/v2.12.0/{file}"), sha)?;
+    put(dir, &exe("monolith"), &data)
+}
+
+fn fetch_tdl(dir: &Path) -> Result<(), String> {
+    let arm = cfg!(target_arch = "aarch64");
+    let (file, sha) = if cfg!(windows) && arm {
+        ("tdl_Windows_arm64.zip", "70d933fb511ffc96f22ee0f896e64e2d1921ba108c527fdf5f4a82c66c4b8ec7")
+    } else if cfg!(windows) {
+        ("tdl_Windows_64bit.zip", "3f219779c07a4be628c34491b9910c18a3b0a0ca0b0aa4f283bb83ab33b007c8")
+    } else if cfg!(target_os = "macos") && arm {
+        ("tdl_MacOS_arm64.tar.gz", "7ea79e68c3f46a5dccdbd0356220a3a689cc00d715fbce9dcabde7f18bb99365")
+    } else if cfg!(target_os = "macos") {
+        ("tdl_MacOS_64bit.tar.gz", "e9c41d70a706e301666e8973cf08c9cb711ba9c11ed0711c8a113835e2fc4e41")
+    } else if arm {
+        ("tdl_Linux_arm64.tar.gz", "d51f9f5d018a5dde6e208dbf27f61439aec30fc61b349e1363af5a3a576ec357")
+    } else {
+        ("tdl_Linux_64bit.tar.gz", "be251adca3ff96c14fd0417f179e9ff119b8073ed3b3c0ac6fe43ec05ebbda77")
+    };
+    let data = pinned("tdl", &format!("https://github.com/iyear/tdl/releases/download/v0.20.4/{file}"), sha)?;
+    if cfg!(windows) { unzip(dir, data, &[exe("tdl")]) } else { untar(dir, &data, "tdl", "tdl") }
+}
+
+// megatools publishes no macOS build, so macOS uses Homebrew's
+fn fetch_megatools(dir: &Path) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return if system_megatools().is_some() {
+            Ok(())
+        } else {
+            Err("MEGA links need megatools. There's no macOS build to download: run \"brew install megatools\" in Terminal.".into())
+        };
+    }
+    let (file, sha) = if cfg!(windows) {
+        ("megatools-1.12.3.20261204-win64.zip", "fcaebc0462869f6b3998bb198ad5431f8a43b65ddceb8d232a891b3f2790af54")
+    } else if cfg!(target_arch = "aarch64") {
+        ("megatools-1.12.3.20261204-linux-aarch64.tar.gz", "02f9afc1a190ff7481d167174176e33e91383d8741edef8ef7f89d1082d3bc66")
+    } else {
+        ("megatools-1.12.3.20261204-linux-x86_64.tar.gz", "86afc6bf040c9b913786c5993b9d5a5b0cbc7162eeecea042c0bc35b640d1f7c")
+    };
+    let data = pinned("megatools", &format!("https://xff.cz/megatools/builds/builds/{file}"), sha)?;
+    if cfg!(windows) {
+        unzip(dir, data, &[exe("megatools"), "ca-certificates.crt".into()])
+    } else {
+        let folder = file.trim_end_matches(".tar.gz");
+        untar(dir, &data, &format!("{folder}/ca-certificates.crt"), "ca-certificates.crt")?;
+        untar(dir, &data, &format!("{folder}/megatools"), "megatools")
+    }
+}
+
+fn system_megatools() -> Option<PathBuf> {
+    ["/opt/homebrew/bin/megatools", "/usr/local/bin/megatools"].iter().map(PathBuf::from).find(|p| p.exists())
+}
+
+fn fetch_binary(name: &str, dir: &Path) -> Result<(), String> {
+    match name {
+        "monolith" => fetch_monolith(dir),
+        "tdl" => fetch_tdl(dir),
+        "megatools" => fetch_megatools(dir),
+        _ => fetch_nm3u8(dir),
+    }
+}
+
+// The tool a link belongs to, among the extra sources
+fn extra_tool(url: &str) -> Option<&'static str> {
+    let url = tauri::Url::parse(url.trim()).ok()?;
+    let host = url.host_str()?.trim_start_matches("www.");
+    let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    match host {
+        "drive.google.com" | "docs.google.com" => Some("gdown"),
+        "mega.nz" | "mega.co.nz" => Some("megatools"),
+        "t.me" | "telegram.me" if segs.len() >= 2 => Some("tdl"),
+        "archive.org" if matches!(segs.first(), Some(&"details" | &"download")) && segs.len() >= 2 => Some("ia"),
+        "huggingface.co" if hf_args(&segs).is_some() => Some("hf"),
+        _ => None,
+    }
+}
+
+// "datasets/owner/name/resolve/main/a/b.json" → the arguments of `hf download`
+fn hf_args(segs: &[&str]) -> Option<Vec<String>> {
+    let (kind, rest) = match *segs.first()? {
+        "datasets" => ("dataset", &segs[1..]),
+        "spaces" => ("space", &segs[1..]),
+        "docs" | "blog" | "papers" | "collections" | "learn" | "models" | "pricing" | "settings" => return None,
+        _ => ("model", segs),
+    };
+    let [owner, name, tail @ ..] = rest else { return None };
+    if owner.starts_with('-') {
+        return None;
+    }
+    let mut args = vec![format!("{owner}/{name}")];
+    if let [page @ ("resolve" | "blob" | "tree"), revision, file @ ..] = tail {
+        if *page != "tree" && !file.is_empty() {
+            args.push(file.join("/"));
+        }
+        args.push(format!("--revision={revision}"));
+    }
+    args.push(format!("--repo-type={kind}"));
+    Some(args)
+}
+
+fn tdl_storage(app: &AppHandle) -> Result<String, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("tdl");
+    Ok(format!("type=bolt,path={}", dir.to_string_lossy()))
+}
+
+// The command that saves `url` into `into`
+fn extra_command(app: &AppHandle, name: &str, url: &str, into: &Path, proxy: &str) -> Result<Command, String> {
+    let installed = ensure_tool(app, name, proxy)?;
+    let mut cmd = tool(app, installed);
+    cmd.current_dir(into).env("PYTHONUNBUFFERED", "1").env("PYTHONIOENCODING", "utf-8");
+    if !proxy.is_empty() {
+        cmd.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy).env("ALL_PROXY", proxy);
+    }
+    let parsed = tauri::Url::parse(url).map_err(|_| "That isn't a valid link.")?;
+    let segs: Vec<&str> = parsed.path_segments().map(|s| s.filter(|s| !s.is_empty()).collect()).unwrap_or_default();
+    match name {
+        "gdown" => {
+            cmd.args(["--continue", "--no-cookies", "--retries", "3", "--"]).arg(url);
+        }
+        "megatools" => {
+            let certs = bin_dir(app).join("ca-certificates.crt");
+            if certs.exists() {
+                cmd.env("CURL_CA_BUNDLE", certs);
+            }
+            cmd.args(["dl", "--path"]).arg(into).arg(url);
+        }
+        "tdl" => {
+            cmd.arg("--storage").arg(tdl_storage(app)?);
+            if !proxy.is_empty() {
+                cmd.args(["--proxy", proxy]);
+            }
+            cmd.args(["dl", "--continue", "--group", "-u", url, "-d"]).arg(into);
+        }
+        "monolith" => {
+            let page = safe_name(&format!("{} {}", parsed.host_str().unwrap_or("page"), segs.last().copied().unwrap_or_default()));
+            cmd.arg("-o").arg(into.join(format!("{page}.html"))).arg("--").arg(url);
+        }
+        "ia" => {
+            let item = segs.get(1).filter(|i| !i.starts_with('-')).ok_or("Paste an archive.org item link (archive.org/details/…).")?;
+            // the uploaded files only, not every converted copy
+            cmd.args(["download", item]);
+            match segs.get(2..) {
+                Some(file) if segs[0] == "download" && !file.is_empty() => cmd.arg(file.join("/")),
+                _ => cmd.arg("--source=original"),
+            };
+            cmd.arg("--destdir").arg(into);
+        }
+        "hf" => {
+            let args = hf_args(&segs).ok_or("Paste a Hugging Face model, dataset or space link.")?;
+            let repo = safe_name(args[0].rsplit('/').next().unwrap_or("model"));
+            cmd.arg("download").args(args).arg("--local-dir").arg(into.join(repo));
+        }
+        _ => return Err("Unknown tool".into()),
+    }
+    Ok(cmd)
+}
+
+fn folder_size(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => folder_size(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+// Moves what a tool saved out of its work folder; returns the one thing saved, or `dir` when there are several
+fn deliver(from: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let mut saved = Vec::new();
+    for entry in std::fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // bookkeeping such as Hugging Face's .cache
+        if name.starts_with('.') {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(entry.path().join(".cache"));
+        let to = dir.join(free_name(dir, &name));
+        std::fs::rename(entry.path(), &to).map_err(|e| format!("Couldn't save {name}: {e}"))?;
+        saved.push(to);
+    }
+    match saved.len() {
+        0 => Err("The tool finished without saving anything.".into()),
+        1 => Ok(saved.remove(0)),
+        _ => Ok(dir.to_path_buf()),
+    }
+}
+
+// These tools draw their progress for a terminal, so progress is the size of the work folder. The folder is named after
+// the link and kept until the download succeeds, so a paused or failed one resumes
+fn extra_download(app: &AppHandle, id: u32, name: &str, url: &str, dir: &str, proxy: &str) -> Result<(), String> {
+    use sha2::Digest;
+    app.state::<Jobs>().1.lock().unwrap().insert(id);
+    let key = format!("{:x}", sha2::Sha256::digest(url.as_bytes()));
+    let (app, name, url, proxy, dir) = (app.clone(), name.to_string(), url.to_string(), proxy.to_string(), PathBuf::from(dir));
+    std::thread::spawn(move || {
+        let work = dir.join(format!(".pd-{}", &key[..12]));
+        let run = || -> Result<Outcome, String> {
+            std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+            let cmd = extra_command(&app, &name, &url, &work, &proxy)?;
+            let Some(io) = manifest_start(&app, id, cmd)? else { return Ok(None) };
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let result = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let mut before = folder_size(&work);
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let now = folder_size(&work);
+                        let p =
+                            json!({"status": "downloading", "unsized": true, "downloaded_bytes": now, "speed": now.saturating_sub(before)});
+                        let _ = app.emit("dl", json!({"id": id, "kind": "progress", "p": p}));
+                        before = now;
+                    }
+                });
+                let result = watch(&app, id, io, |_| None);
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                result
+            });
+            Ok(match result {
+                Some(Ok((_, warnings))) => {
+                    let path = deliver(&work, &dir)?;
+                    let _ = std::fs::remove_dir_all(&work);
+                    Some(Ok((path.to_string_lossy().into_owned(), warnings)))
+                }
+                Some(Err(e)) if name == "tdl" && e.to_lowercase().contains("auth") => {
+                    Some(Err(format!("Sign in to Telegram first: Settings → Tools → tdl → Sign in.\n{e}")))
+                }
+                other => other,
+            })
+        };
+        let result = run().unwrap_or_else(|e| Some(Err(e)));
+        let active = app.state::<Jobs>().1.lock().unwrap().remove(&id);
+        finish(&app, id, if active { result } else { None });
+    });
+    Ok(())
+}
+
+// Telegram sign-in shows a QR code and may ask for a password, so it runs in a terminal window
+#[tauri::command]
+async fn tdl_login(app: AppHandle, proxy: String) -> Result<(), String> {
+    let tdl = ensure_tool(&app, "tdl", &proxy)?;
+    let mut args = vec!["--storage".to_string(), tdl_storage(&app)?];
+    if !proxy.is_empty() {
+        args.extend(["--proxy".to_string(), proxy]);
+    }
+    args.extend(["login", "-T", "qr"].map(String::from));
+    #[cfg(windows)]
+    let started = Command::new("cmd").args(["/c", "start", "Telegram sign-in", "cmd", "/k"]).arg(&tdl).args(&args).status();
+    #[cfg(target_os = "macos")]
+    let started = {
+        let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+        let line = std::iter::once(tdl.to_string_lossy().into_owned()).chain(args).map(|a| quote(&a)).collect::<Vec<_>>().join(" ");
+        let dir = bin_dir(&app);
+        // removes itself first: the line can hold the proxy password
+        put(&dir, "tdl-login.command", format!("#!/bin/sh\nrm -- \"$0\"\nclear\n{line}\n").as_bytes())?;
+        Command::new("open").arg(dir.join("tdl-login.command")).status()
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let started = Command::new("x-terminal-emulator").arg("-e").arg(&tdl).args(&args).status();
+    if started.is_ok_and(|s| s.success()) { Ok(()) } else { Err("Couldn't open a terminal for the sign-in.".into()) }
+}
+
 // uv installs and runs the Python tools (gallery-dl, streamlink) with a Python of its own
 fn fetch_uv(dir: &std::path::Path) -> Result<(), String> {
     let target = if cfg!(windows) {
@@ -217,7 +582,7 @@ fn fetch_uv(dir: &std::path::Path) -> Result<(), String> {
         "x86_64-unknown-linux-gnu.tar.gz"
     };
     let url = format!("https://github.com/astral-sh/uv/releases/latest/download/uv-{target}");
-    let data = fetch(&url, |_| format!("{url}.sha256"), "")?;
+    let data = fetch("uv", &url, |_| format!("{url}.sha256"), "")?;
     if cfg!(windows) {
         return unzip(dir, data, &[exe("uv")]);
     }
@@ -230,7 +595,7 @@ fn fetch_uv(dir: &std::path::Path) -> Result<(), String> {
 }
 
 // The Python tools uv may install; Settings → Tools lists them
-const UV_TOOLS: &[&str] = &["gallery-dl", "streamlink"];
+const UV_TOOLS: &[&str] = &["gallery-dl", "streamlink", "gdown", "ia", "hf"];
 
 // uv with every path inside the app's own folders, its own Python only, and the app's proxy
 fn uv(app: &AppHandle, proxy: &str) -> Result<Command, String> {
@@ -260,16 +625,23 @@ fn ensure_tool(app: &AppHandle, name: &str, proxy: &str) -> Result<PathBuf, Stri
     if exe_path.exists() {
         return Ok(exe_path);
     }
+    if name == "megatools"
+        && cfg!(target_os = "macos")
+        && let Some(found) = system_megatools()
+    {
+        return Ok(found);
+    }
     let _guard = TOOL_CHANGES.try_lock().map_err(|_| "Another tool installation is in progress. Try again when it finishes.")?;
     std::fs::create_dir_all(bin_dir(app)).map_err(|e| e.to_string())?;
+    use_proxy(proxy);
     let what = match name {
         "gallery-dl" => "gallery",
         "streamlink" => "live stream",
         _ => name,
     };
     let _ = app.emit("probe-log", format!("Getting {what} support… (first time only)"));
-    if name == NM3U8 {
-        fetch_nm3u8(&bin_dir(app))?;
+    if BINARIES.contains(&name) {
+        fetch_binary(name, &bin_dir(app))?;
         return Ok(exe_path);
     }
     if !UV_TOOLS.contains(&name) {
@@ -279,44 +651,51 @@ fn ensure_tool(app: &AppHandle, name: &str, proxy: &str) -> Result<PathBuf, Stri
         fetch_uv(&bin_dir(app))?;
     }
     // pysocks lets the tool use a SOCKS proxy
-    uv_run(app, proxy, &["tool", "install", "--force", name, "--with", "pysocks"])?;
+    tool_progress(name, None);
+    uv_run(app, proxy, &["tool", "install", "--force", package(name), "--with", "pysocks"])?;
     if exe_path.exists() { Ok(exe_path) } else { Err(format!("Couldn't install {name}")) }
 }
 
 #[tauri::command]
 async fn remove_tool(app: AppHandle, name: String) -> Result<(), String> {
     let _guard = TOOL_CHANGES.try_lock().map_err(|_| "Another tool installation is in progress. Try again when it finishes.")?;
-    if name == NM3U8 {
-        return std::fs::remove_file(bin_dir(&app).join(exe(NM3U8))).map_err(|e| e.to_string());
+    if BINARIES.contains(&name.as_str()) {
+        return std::fs::remove_file(bin_dir(&app).join(exe(&name))).map_err(|e| e.to_string());
     }
     if !UV_TOOLS.contains(&name.as_str()) {
         return Err("Unknown tool".into());
     }
-    uv_run(&app, "", &["tool", "uninstall", &name])
+    uv_run(&app, "", &["tool", "uninstall", package(&name)])
 }
 
 // The app ships without yt-dlp, ffmpeg, deno and aria2c; fetch whichever are missing on first launch
 #[tauri::command]
-async fn install_tools(app: AppHandle) -> Result<(), String> {
+async fn install_tools(app: AppHandle, proxy: String) -> Result<(), String> {
     let _guard = TOOL_CHANGES.try_lock().map_err(|_| "Another tool installation is in progress. Try again when it finishes.")?;
+    use_proxy(&proxy);
     let dir = bin_dir(&app);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let has = |n: &str| dir.join(exe(n)).exists();
+    let mut errors = Vec::new();
     if !ytdlp_exe(&app).exists() {
-        fetch_ytdlp(&dir)?;
-        // macOS scans a new executable on its first run (~14 s); take that hit now, not on the user's first fetch
-        let _ = ytdlp_out(&app, &["--version"]);
+        match fetch_ytdlp(&dir) {
+            // macOS scans a new executable on its first run (~14 s); take that hit now, not on the user's first fetch
+            Ok(()) => drop(ytdlp_out(&app, &["--version"])),
+            Err(e) => errors.push(format!("yt-dlp: {e}")),
+        }
     }
-    if !has("ffmpeg") || !has("ffprobe") {
-        fetch_ffmpeg(&dir)?;
+    type Fetch = fn(&Path) -> Result<(), String>;
+    let rest: [(&str, bool, Fetch); 3] = [
+        ("ffmpeg", has("ffmpeg") && has("ffprobe"), fetch_ffmpeg),
+        ("deno", has("deno"), fetch_deno),
+        ("aria2c", has("aria2c"), fetch_aria2),
+    ];
+    for (name, present, get) in rest {
+        if !present && let Err(e) = get(&dir) {
+            errors.push(format!("{name}: {e}"));
+        }
     }
-    if !has("deno") {
-        fetch_deno(&dir)?;
-    }
-    if !has("aria2c") {
-        fetch_aria2(&dir)?;
-    }
-    Ok(())
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
 // First version-looking word of each tool's version line ("ffmpeg version N-1234-g…" → "N-1234-g…"); null when missing
@@ -328,13 +707,20 @@ async fn tool_versions(app: AppHandle) -> Value {
         out.lines()
             .next()?
             .split_whitespace()
+            .map(|w| w.trim_start_matches("version="))
             .find(|w| w.starts_with(|c: char| c.is_ascii_digit()) || w.starts_with("N-"))
             .map(str::to_string)
     };
     let mut out = json!({"ffmpeg": v("ffmpeg", "-version"), "deno": v("deno", "--version"), "aria2c": v("aria2c", "--version"), "ffprobe": v("ffprobe", "-version"), "uv": v("uv", "--version")});
     out[NM3U8] = json!(v(NM3U8, "--version"));
+    out["monolith"] = json!(v("monolith", "--version"));
+    out["tdl"] = json!(v("tdl", "version"));
+    out["megatools"] = json!(v("megatools", "--version"));
+    if cfg!(target_os = "macos") && system_megatools().is_some() {
+        out["megatools"] = json!("installed");
+    }
     for t in UV_TOOLS {
-        out[*t] = json!(v(t, "--version"));
+        out[*t] = json!(v(t, if *t == "hf" { "version" } else { "--version" }));
     }
     out
 }
@@ -342,6 +728,7 @@ async fn tool_versions(app: AppHandle) -> Value {
 // Each tool can be prepared before its first use; native tools use the existing verified builds.
 #[tauri::command]
 async fn install_tool(app: AppHandle, name: String, proxy: String) -> Result<String, String> {
+    use_proxy(&proxy);
     let _guard = TOOL_CHANGES.try_lock().map_err(|_| "Another tool installation is in progress. Try again when it finishes.")?;
     let dir = bin_dir(&app);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -351,12 +738,13 @@ async fn install_tool(app: AppHandle, name: String, proxy: String) -> Result<Str
         "deno" => fetch_deno(&dir)?,
         "aria2c" => fetch_aria2(&dir)?,
         "uv" => fetch_uv(&dir)?,
-        NM3U8 => fetch_nm3u8(&dir)?,
+        n if BINARIES.contains(&n) => fetch_binary(n, &dir)?,
         n if UV_TOOLS.contains(&n) => {
             if !dir.join(exe("uv")).exists() {
                 fetch_uv(&dir)?;
             }
-            uv_run(&app, &proxy, &["tool", "install", "--force", "--upgrade", n, "--with", "pysocks"])?;
+            tool_progress(n, None);
+            uv_run(&app, &proxy, &["tool", "install", "--force", "--upgrade", package(n), "--with", "pysocks"])?;
         }
         _ => return Err("Unknown tool".into()),
     }
@@ -397,7 +785,7 @@ fn ytdlp_build() -> (&'static str, &'static str) {
 // Download and unpack the latest yt-dlp into bin/yt-dlp-app, swapping it in only once it is complete
 fn fetch_ytdlp(bin: &std::path::Path) -> Result<(), String> {
     let (zip, _) = ytdlp_build();
-    let data = fetch(&format!("{YTDLP}/{zip}"), |_| format!("{YTDLP}/SHA2-256SUMS"), zip)?;
+    let data = fetch("yt-dlp", &format!("{YTDLP}/{zip}"), |_| format!("{YTDLP}/SHA2-256SUMS"), zip)?;
     let (to, tmp) = (bin.join("yt-dlp-app"), bin.join("yt-dlp-app.part"));
     let _ = std::fs::remove_dir_all(&tmp);
     zip::ZipArchive::new(std::io::Cursor::new(data))
@@ -1199,6 +1587,9 @@ fn pick_tool(url: &str) -> Tool {
 // The tool the UI should use for this link.
 #[tauri::command]
 fn route(url: String) -> &'static str {
+    if let Some(tool) = extra_tool(&url).filter(|_| pick_tool(&url) != Tool::Aria2) {
+        return tool;
+    }
     match pick_tool(&url) {
         Tool::Aria2 => "aria2c",
         Tool::GalleryDl => "gallery-dl",
@@ -1295,11 +1686,27 @@ fn manifest_progress(line: &str) -> Option<Value> {
     (percent.is_finite() && (0.0..=100.0).contains(&percent)).then(|| json!({"status": "downloading", "percent": percent}))
 }
 
-fn manifest_download(app: &AppHandle, id: u32, url: &str, dir: &str, proxy: &str) -> Result<(), String> {
+fn manifest_download(app: &AppHandle, id: u32, url: &str, dir: &str, proxy: &str, name: &str) -> Result<(), String> {
+    let name = safe_name(name);
     app.state::<Jobs>().1.lock().unwrap().insert(id);
     let (app, url, dir, proxy) = (app.clone(), url.to_string(), dir.to_string(), proxy.to_string());
     std::thread::spawn(move || {
-        let result = manifest_run(&app, id, &url, &dir, &proxy).unwrap_or_else(|e| Some(Err(e)));
+        let folder = Path::new(&dir).join(format!(
+            ".stream-{}-{id}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
+        ));
+        let mut result = manifest_run(&app, id, &url, &folder, &proxy).unwrap_or_else(|e| Some(Err(e)));
+        if let Some(Ok((path, _))) = &mut result {
+            let ext = Path::new(path.as_str()).extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+            let name = if name.is_empty() { "Stream" } else { &name };
+            let to = Path::new(&dir).join(free_name(Path::new(&dir), &format!("{name}.{ext}")));
+            match std::fs::rename(path.as_str(), &to) {
+                Ok(()) => *path = to.to_string_lossy().into_owned(),
+                Err(e) => result = Some(Err(format!("Couldn't save the stream: {e}"))),
+            }
+        }
+        // the folder is ours alone: leftovers of a stopped or failed download go with it
+        let _ = std::fs::remove_dir_all(&folder);
         let active = app.state::<Jobs>().1.lock().unwrap().remove(&id);
         finish(&app, id, if active { result } else { None });
     });
@@ -1316,7 +1723,7 @@ fn manifest_start(app: &AppHandle, id: u32, cmd: Command) -> Result<Option<(Chil
     start(app, id, cmd).map(Some)
 }
 
-fn manifest_run(app: &AppHandle, id: u32, url: &str, dir: &str, proxy: &str) -> Result<Outcome, String> {
+fn manifest_run(app: &AppHandle, id: u32, url: &str, folder: &Path, proxy: &str) -> Result<Outcome, String> {
     let _ = app.emit("dl", json!({"id": id, "kind": "progress", "p": {"message": "Checking stream protection…"}}));
     check_manifest(url, proxy)?;
     if !app.state::<Jobs>().1.lock().unwrap().contains(&id) {
@@ -1326,13 +1733,8 @@ fn manifest_run(app: &AppHandle, id: u32, url: &str, dir: &str, proxy: &str) -> 
         let _ = app.emit("dl", json!({"id": id, "kind": "progress", "p": {"message": "Getting HLS/DASH support… (first time only)"}}));
     }
     let binary = ensure_tool(app, NM3U8, proxy)?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // A fresh folder prevents the tool's automatic mux/rename from overwriting existing files.
-    let folder = Path::new(dir).join(format!(
-        "Stream-{}-{id}",
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
-    ));
-    std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let mut cmd = tool(app, binary);
     // Spectre.Console can crash with zero terminal dimensions when stdout is a pipe.
     cmd.env("COLUMNS", "120")
@@ -1340,9 +1742,9 @@ fn manifest_run(app: &AppHandle, id: u32, url: &str, dir: &str, proxy: &str) -> 
         .env("TERM", "xterm-256color")
         .arg(url)
         .arg("--save-dir")
-        .arg(&folder)
+        .arg(folder)
         .arg("--tmp-dir")
-        .arg(&folder)
+        .arg(folder)
         .args([
             "--save-name",
             "Stream",
@@ -1392,7 +1794,7 @@ fn manifest_run(app: &AppHandle, id: u32, url: &str, dir: &str, proxy: &str) -> 
                     "--progress-template",
                     "download:%(progress)j",
                     "--print",
-                    "after_move:filepath",
+                    "after_move:saved:%(filepath)s",
                     "--merge-output-format",
                     "mp4",
                     "-o",
@@ -1519,6 +1921,8 @@ const EXPLAIN: &[(&[&str], &str)] = &[
 
 // Last ERROR line, plus a plain-language explanation on its own first line when we recognise it
 fn last_error(stderr: &str) -> String {
+    // progress bars redraw with carriage returns
+    let stderr = stderr.replace('\r', "\n");
     let raw = stderr
         .lines()
         .rev()
@@ -1557,6 +1961,11 @@ struct Opts {
     sponsors: bool,
     #[serde(default)]
     prefix: String,
+    // trim: "*1:00-2:30" (either end may be 0 or inf); naming: "channel", "date" or title only
+    #[serde(default)]
+    section: String,
+    #[serde(default)]
+    naming: String,
 }
 
 // One JSON line per item: a single video comes back whole (with formats), a playlist or channel as flat entries streamed
@@ -1603,15 +2012,30 @@ const DOWNLOAD_ARGS: &[&str] = &[
     "--concurrent-fragments", "8",
     "--progress-template", "download:%(progress)j",
     "--print", "video:%(.{title,thumbnail})j",
-    "--print", "after_move:filepath",
+    "--print", "after_move:saved:%(filepath)s", "--encoding", "utf-8",
     "-P",
 ];
+
+// "Song.mp3" → "Song (2).mp3" when a finished file has the name; a partial one (with its .aria2 file) is resumed
+fn free_name(dir: &Path, name: &str) -> String {
+    let (stem, ext) = name.rsplit_once('.').map_or((name, String::new()), |(s, e)| (s, format!(".{e}")));
+    std::iter::once(name.to_string())
+        .chain((2..).map(|i| format!("{stem} ({i}){ext}")))
+        .find(|n| !dir.join(n).exists() || dir.join(format!("{n}.aria2")).exists())
+        .unwrap()
+}
+
+// A page-provided name as one safe file name
+fn safe_name(name: &str) -> String {
+    let n: String = name.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).take(80).collect();
+    n.trim().trim_matches('.').to_string()
+}
 
 // tool: "streamlink" records a live stream (quality, name = file name without extension, minutes = stop after), "gallery-dl" for image galleries, "aria2c" for direct files and torrents (opts unused; files = "1,3", the torrent files to get), anything else is
 // yt-dlp; fast hands yt-dlp's plain HTTP downloads to aria2c, and a failure retries once with yt-dlp's own downloader
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn download(
+async fn download(
     app: AppHandle,
     id: u32,
     url: String,
@@ -1629,7 +2053,10 @@ fn download(
     let aria2_options = aria2_options.unwrap_or_default();
     aria2_options.args()?;
     if tool.as_deref() == Some(NM3U8) {
-        return manifest_download(&app, id, &url, &dir, &proxy);
+        return manifest_download(&app, id, &url, &dir, &proxy, name.as_deref().unwrap_or("Stream"));
+    }
+    if let Some(extra) = tool.as_deref().filter(|t| EXTRA.contains(t)) {
+        return extra_download(&app, id, extra, &url, &dir, &proxy);
     }
     if tool.as_deref() == Some("streamlink") {
         return live_download(
@@ -1659,7 +2086,7 @@ fn download(
             if n.contains(['/', '\\']) || n.starts_with('.') {
                 return Err("Invalid file name".into());
             }
-            cmd.arg(format!("--out={n}"));
+            cmd.arg(format!("--out={}", free_name(Path::new(&dir), &n)));
         }
         cmd.arg("--").arg(&url);
         let io = start(&app, id, cmd)?;
@@ -1669,7 +2096,7 @@ fn download(
     }
     let opts = opts.ok_or("No download options")?;
     // aria2c can't do SOCKS, and isn't there until install_tools has fetched it
-    let fast = fast.unwrap_or(true) && !proxy.starts_with("socks") && bin_dir(&app).join(exe("aria2c")).exists();
+    let fast = fast.unwrap_or(true) && opts.section.is_empty() && !proxy.starts_with("socks") && bin_dir(&app).join(exe("aria2c")).exists();
     let _ = app.emit("dl", json!({"id": id, "kind": "engine", "engine": "yt-dlp"}));
     let io = start(&app, id, ytdlp_download(&app, &url, &dir, &proxy, &opts, fast, &aria2_options)?)?;
     std::thread::spawn(move || {
@@ -1708,11 +2135,30 @@ fn ytdlp_download(
     if !opts.prefix.is_empty() && (n.is_empty() || n.len() > 6 || !n.bytes().all(|b| b.is_ascii_digit())) {
         return Err("Invalid file number".into());
     }
-    cmd.arg("-o").arg(format!("{}%(title)s.%(ext)s", opts.prefix));
-    cmd.args(DOWNLOAD_ARGS).arg(dir).arg("--merge-output-format").arg(&opts.container).arg("-f").arg(&opts.format);
+    let height = if opts.audio { "" } else { "%(height& [{}p]|)s" };
+    let stem = match opts.naming.as_str() {
+        "channel" => "%(uploader,channel|Unknown).60B - %(title).120B",
+        "date" => "%(upload_date>%Y-%m-%d,epoch>%Y-%m-%d)s - %(title).120B",
+        _ => "%(title).150B",
+    };
+    let mut clip = String::new();
+    if !opts.section.is_empty() {
+        let range = opts.section.strip_prefix('*').unwrap_or_default().replace("inf", "end");
+        if range.is_empty() || !range.chars().all(|c| c.is_ascii_digit() || ":.-end".contains(c)) {
+            return Err("Invalid trim times".into());
+        }
+        cmd.arg("--download-sections").arg(&opts.section);
+        clip = format!(" [clip {}]", range.replace(':', "."));
+    }
+    cmd.arg("-o").arg(format!("{}{stem}{height}{clip}.%(ext)s", opts.prefix));
+    // WEBM holds only VP8/VP9/AV1 with Opus/Vorbis: ask for WebM audio, and use MKV for anything that doesn't fit
+    let webm = !opts.audio && opts.container == "webm";
+    let format = if webm { opts.format.replace("[ext=m4a]", "[ext=webm]") } else { opts.format.clone() };
+    let merge = if webm { "webm/mkv" } else { &opts.container };
+    cmd.args(DOWNLOAD_ARGS).arg(dir).arg("--merge-output-format").arg(merge).arg("-f").arg(format);
     // video lands in the chosen container even when the site serves a single file in another one
     if !opts.audio {
-        cmd.arg("--remux-video").arg(&opts.container);
+        cmd.arg("--remux-video").arg(if webm { "webm>webm/mkv" } else { &opts.container });
     }
     if !opts.convert.is_empty() {
         cmd.args(["-x", "--audio-format"]).arg(&opts.convert);
@@ -1774,11 +2220,12 @@ fn watch(app: &AppHandle, id: u32, (out, mut err): (ChildStdout, ChildStderr), m
         s
     });
     // yt-dlp prints the final path as its last plain line; aria2c logs "Download complete: <path>" before more output
-    let (mut last, mut done) = (String::new(), None);
+    let (mut last, mut done, mut saved) = (String::new(), None, None);
     for line in BufReader::new(out).lines().map_while(Result::ok) {
         match serde_json::from_str::<Value>(&line) {
             Ok(p) if p.get("status").is_some() => drop(app.emit("dl", json!({"id": id, "kind": "progress", "p": p}))),
             Ok(info) => drop(app.emit("dl", json!({"id": id, "kind": "info", "info": info}))),
+            Err(_) if line.starts_with("saved:") => saved = Some(line["saved:".len()..].to_string()),
             Err(_) => match parse(&line) {
                 Some(p) => drop(app.emit("dl", json!({"id": id, "kind": "progress", "p": p}))),
                 None if line.trim().is_empty() => {}
@@ -1798,7 +2245,7 @@ fn watch(app: &AppHandle, id: u32, (out, mut err): (ChildStdout, ChildStderr), m
     let child = app.state::<Jobs>().0.lock().unwrap().remove(&id);
     match child.map(|mut c| c.wait()) {
         None => None,
-        Some(Ok(s)) if s.success() => Some(Ok((done.unwrap_or(last), warnings(&stderr)))),
+        Some(Ok(s)) if s.success() => Some(Ok((saved.or(done).unwrap_or(last), warnings(&stderr)))),
         // aria2c reports errors on stdout
         _ => Some(Err(last_error(&format!("{last}\n{stderr}")))),
     }
@@ -1814,6 +2261,12 @@ fn finish(app: &AppHandle, id: u32, r: Outcome) {
         Some(Err(error)) => json!({"id": id, "kind": "failed", "error": error}),
     };
     let _ = app.emit("dl", ev);
+}
+
+// For each saved path, whether it has since been moved or deleted
+#[tauri::command]
+fn missing(paths: Vec<String>) -> Vec<bool> {
+    paths.iter().map(|p| !Path::new(p).exists()).collect()
 }
 
 #[tauri::command]
@@ -1845,10 +2298,11 @@ fn ytdlp_out(app: &AppHandle, args: &[&str]) -> Result<String, String> {
 
 // The unpacked build can't update itself, so compare with the latest release tag and re-download when it differs
 #[tauri::command]
-async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
+async fn update_ytdlp(app: AppHandle, proxy: String) -> Result<String, String> {
+    use_proxy(&proxy);
     let _guard = TOOL_CHANGES.try_lock().map_err(|_| "Another tool installation is in progress. Try again when it finishes.")?;
     use ureq::ResponseExt;
-    let res = ureq::get("https://github.com/yt-dlp/yt-dlp/releases/latest").call().map_err(|e| e.to_string())?;
+    let res = agent()?.get("https://github.com/yt-dlp/yt-dlp/releases/latest").call().map_err(|e| e.to_string())?;
     let latest = res.get_uri().path().rsplit('/').next().unwrap_or_default().to_string();
     let current = ytdlp_out(&app, &["--version"])?;
     if current == latest {
@@ -1867,6 +2321,145 @@ async fn test_proxy(proxy: String) -> Result<String, String> {
     let t = std::time::Instant::now();
     agent.get("https://www.youtube.com/generate_204").call().map_err(|e| e.to_string())?;
     Ok(format!("Works · {} ms", t.elapsed().as_millis()))
+}
+
+// The newest entries of a followed channel or playlist, without downloading anything
+#[tauri::command]
+async fn list_entries(app: AppHandle, url: String, proxy: String) -> Result<Value, String> {
+    let mut cmd = ytdlp(&app);
+    cmd.args(["--proxy", &proxy, "-J", "--flat-playlist"]);
+    // a channel lists newest first; a playlist adds at the end, so it is read whole
+    if url.contains("/@") || url.contains("/channel/") {
+        cmd.args(["--playlist-end", "30"]);
+    }
+    let o = cmd.arg("--").arg(&url).output().map_err(start_err)?;
+    if !o.status.success() {
+        return Err(last_error(&String::from_utf8_lossy(&o.stderr)));
+    }
+    let v: Value = serde_json::from_slice(&o.stdout).map_err(|e| e.to_string())?;
+    let entries: Vec<Value> = v["entries"]
+        .as_array()
+        .ok_or("This link isn't a channel or playlist.")?
+        .iter()
+        .map(|e| json!({"id": e["id"], "url": e["url"], "title": e["title"]}))
+        .collect();
+    Ok(json!({"title": v["title"], "entries": entries}))
+}
+
+// Closing the window leaves the app in the menu bar (macOS) or notification area (Windows)
+static KEEP_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[tauri::command]
+fn keep_running(on: bool) {
+    KEEP_RUNNING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn tray_status(app: AppHandle, text: String) {
+    if let Some(tray) = app.tray_by_id("main") {
+        #[cfg(target_os = "macos")]
+        let _ = tray.set_title(Some(&text));
+        let _ = tray.set_tooltip(Some(format!("Personal Downloader {text}")));
+    }
+}
+
+fn show_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+// When the panel last hid itself: the tray click that closes it takes its focus first, and must not reopen it
+static MINI_HIDDEN: Mutex<Option<Instant>> = Mutex::new(None);
+
+#[tauri::command]
+fn hide_mini(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("mini") {
+        let _ = w.hide();
+    }
+}
+
+#[tauri::command]
+fn open_main(app: AppHandle) {
+    hide_mini(app.clone());
+    show_window(&app);
+}
+
+// Below the menu bar icon on macOS, above the notification area icon elsewhere, kept inside the screen
+fn toggle_mini(app: &AppHandle, rect: tauri::Rect) {
+    let Some(w) = app.get_webview_window("mini") else { return };
+    if w.is_visible().unwrap_or(false) || MINI_HIDDEN.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+        return hide_mini(app.clone());
+    }
+    let scale = w.scale_factor().unwrap_or(1.0);
+    let (at, icon) = (rect.position.to_physical::<f64>(scale), rect.size.to_physical::<f64>(scale));
+    if let Ok(size) = w.outer_size() {
+        let mut x = at.x + icon.width / 2.0 - f64::from(size.width) / 2.0;
+        let y = if cfg!(target_os = "macos") { at.y + icon.height } else { at.y - f64::from(size.height) };
+        if let Ok(Some(m)) = app.monitor_from_point(at.x, at.y) {
+            let left = f64::from(m.position().x);
+            x = x.min(left + f64::from(m.size().width) - f64::from(size.width)).max(left);
+        }
+        let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+    }
+    let _ = w.show();
+    let _ = w.set_focus();
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::tray::{MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    tauri::WebviewWindowBuilder::new(app, "mini", tauri::WebviewUrl::App("mini.html".into()))
+        .inner_size(340.0, 420.0)
+        .decorations(false)
+        .resizable(false)
+        .always_on_top(true)
+        .visible_on_all_workspaces(true)
+        .skip_taskbar(true)
+        .visible(false)
+        .build()?;
+    // black on macOS, where the system recolours it for the menu bar
+    let icon = if cfg!(target_os = "macos") || light_taskbar() {
+        tauri::include_image!("icons/tray.png")
+    } else {
+        tauri::include_image!("icons/tray-light.png")
+    };
+    let tray = TrayIconBuilder::with_id("main").icon(icon).icon_as_template(true).on_tray_icon_event(|tray, event| {
+        if let TrayIconEvent::Click { button_state: MouseButtonState::Up, rect, .. } = event {
+            toggle_mini(tray.app_handle(), rect);
+        }
+    });
+    tray.build(app)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn autostart(app: AppHandle, on: Option<bool>) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let launch = app.autolaunch();
+    if let Some(on) = on {
+        if on { launch.enable() } else { launch.disable() }.map_err(|e| e.to_string())?;
+    }
+    launch.is_enabled().map_err(|e| e.to_string())
+}
+
+// White on a dark taskbar, black on a light one; read once at launch
+fn light_taskbar() -> bool {
+    #[cfg(windows)]
+    {
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+        let mut cmd = Command::new("reg");
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+        cmd.args(["query", key, "/v", "SystemUsesLightTheme"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("0x1"))
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+#[tauri::command]
+fn quit(app: AppHandle) {
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -1926,8 +2519,41 @@ fn restart_to_update(app: AppHandle) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            let _ = APP.set(app.handle().clone());
+            // no tray on Linux: its library is often missing, and loading it would crash the app at launch
+            if !cfg!(target_os = "linux") {
+                build_tray(app)?;
+            }
+            if !cfg!(target_os = "linux")
+                && std::env::args().any(|a| a == "--hidden")
+                && let Some(w) = app.get_webview_window("main")
+            {
+                let _ = w.hide();
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Focused(false) if window.label() == "mini" => {
+                *MINI_HIDDEN.lock().unwrap() = Some(Instant::now());
+                let _ = window.hide();
+            }
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                // Linux desktops don't all show a tray, so closing quits there. The hidden panel must not keep the app alive
+                if !cfg!(target_os = "linux") && KEEP_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else if window.label() == "main" {
+                    window.app_handle().exit(0);
+                }
+            }
+            _ => {}
+        })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        // a login start passes --hidden, so only the tray icon appears
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .plugin(tauri_plugin_notification::init())
         .manage(Jobs::default())
         .manage(Pending::default())
@@ -1941,6 +2567,15 @@ pub fn run() {
             remove_tool,
             download,
             cancel,
+            missing,
+            list_entries,
+            keep_running,
+            tray_status,
+            hide_mini,
+            open_main,
+            quit,
+            autostart,
+            tdl_login,
             update_ytdlp,
             ytdlp_info,
             install_ytdlp,
@@ -1961,6 +2596,16 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, ev| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = ev {
+                show_window(app);
+            }
+            if let tauri::RunEvent::Exit = ev {
+                let ids: Vec<u32> = app.state::<Jobs>().0.lock().unwrap().keys().copied().collect();
+                for id in ids {
+                    cancel(app.state::<Jobs>(), id);
+                }
+            }
             // a downloaded update the user didn't restart for installs silently once the app quits
             if let tauri::RunEvent::Exit = ev
                 && let Some(info) = app.state::<Pending>().0.lock().unwrap().take()
@@ -1974,6 +2619,38 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routes_extra_sources() {
+        for (url, tool) in [
+            ("https://drive.google.com/file/d/abc/view", "gdown"),
+            ("https://mega.nz/file/abc#key", "megatools"),
+            ("https://t.me/channel/12", "tdl"),
+            ("https://archive.org/details/item", "ia"),
+            ("https://huggingface.co/owner/model", "hf"),
+            ("https://huggingface.co/docs/hub/index", "yt-dlp"),
+            ("https://t.me/channel", "yt-dlp"),
+        ] {
+            assert_eq!(route(url.into()), tool, "{url}");
+        }
+        assert_eq!(
+            hf_args(&["datasets", "o", "n", "resolve", "main", "a", "b.json"]).unwrap(),
+            ["o/n", "a/b.json", "--revision=main", "--repo-type=dataset"]
+        );
+    }
+
+    #[test]
+    fn keeps_names_apart_and_safe() {
+        let dir = std::env::temp_dir().join(format!("pd-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.mp3"), "x").unwrap();
+        assert_eq!(free_name(&dir, "a.mp3"), "a (2).mp3");
+        // a partial download keeps its name, so it resumes
+        std::fs::write(dir.join("a.mp3.aria2"), "x").unwrap();
+        assert_eq!(free_name(&dir, "a.mp3"), "a.mp3");
+        assert_eq!(safe_name("../a/b:c."), "_a_b_c");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn validates_aria2_settings() {

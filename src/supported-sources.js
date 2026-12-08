@@ -27,5 +27,13 @@ export function supportedSources(extractors) {
   add("direct-files", "Direct file URLs", "Download a file from its direct link", "files", "aria2c");
   add("torrents", "Magnets & torrent files", "Magnet links, .torrent URLs and local .torrent files", "files", "aria2c");
   add("manifests", "HLS / DASH streams", "Unencrypted .m3u8 and .mpd links", "files", "N_m3u8DL-RE");
+  add("drive", "Google Drive", "Public files and folders", "files", "gdown");
+  add("mega", "MEGA", "mega.nz files and folders", "files", "megatools");
+  add("telegram", "Telegram", "t.me message links; sign in under Settings → Tools", "files", "tdl");
+  add("internet-archive", "Internet Archive", "archive.org items", "files", "internetarchive");
+  add("huggingface", "Hugging Face", "Models, datasets and spaces", "files", "huggingface");
+  add("web-pages", "Web pages", "Save any page as one HTML file; choose monolith under Download with", "files", "monolith");
+  add("media-tools", "Media processing", "Merging, converting and site access for video downloads", "media", "ffmpeg");
+  add("media-tools", "Media processing", "", "media", "deno");
   return [...sources.values()].sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true, sensitivity: "base" }));
 }

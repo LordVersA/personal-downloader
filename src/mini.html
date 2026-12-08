@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="stylesheet" href="styles.css" />
+    <title>Quick download</title>
+    <script type="module" src="mini.js"></script>
+  </head>
+  <body class="mini">
+    <nav class="seg" id="tabs"><button type="button" data-tab="add" aria-pressed="true">Download</button><button type="button" data-tab="library" aria-pressed="false">Library</button></nav>
+    <form id="add" autocomplete="off">
+      <input class="search" id="link" dir="auto" placeholder="Paste links" aria-label="Link" spellcheck="false" />
+      <button class="btn primary" type="submit">Download</button>
+      <details class="desc"><summary id="advanced">Advanced</summary>
+        <select id="quality" aria-label="Quality"><option value="ask">Ask every time</option><option value="best">Best video</option><option value="1080">1080p video</option><option value="720">720p video</option><option value="mp3">Music MP3</option><option value="audio">Original audio</option></select>
+      </details>
+      <small id="note" role="status"></small>
+      <div id="choices" hidden></div>
+    </form>
+    <ul class="mini-list" id="list"></ul>
+    <ul class="mini-list" id="library" hidden></ul>
+    <footer><button class="link-btn" type="button" id="open">Open app</button><button class="link-btn danger" type="button" id="quit">Quit</button></footer>
+  </body>
+</html>

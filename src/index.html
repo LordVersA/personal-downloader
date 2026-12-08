@@ -22,17 +22,25 @@
       <form class="intake card" id="intake" autocomplete="off">
         <label class="sr" for="link">Link</label>
         <input id="link" name="link" dir="auto" placeholder="Paste a URL or magnet link" autofocus spellcheck="false" />
+        <button class="btn" type="button" id="fetch-cancel" hidden>Cancel</button>
         <button class="key" type="submit" id="fetch">Find download</button>
       </form>
       <div class="download-support" aria-label="Supported downloads"><span>Video &amp; audio</span><span>Playlists</span><span>Direct files</span><span>Magnets &amp; torrents</span><span>Galleries</span><span>Live &amp; streams</span></div>
-      <div class="download-options"><div class="engine-picker"><label for="use">Download with</label><span class="engine-select"><select id="use" aria-describedby="engine-note"><option value="">Automatic</option><option value="yt-dlp">yt-dlp</option><option value="aria2c">aria2c</option><option value="gallery-dl">gallery-dl</option><option value="streamlink">Streamlink</option><option value="N_m3u8DL-RE">N_m3u8DL-RE</option></select></span></div><button class="btn torrent-open" type="button" id="open-torrent"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h7l2 2h9v11H3zM3 7V4h7l2 3"/></svg>Open .torrent file</button></div>
+      <div class="download-options"><div class="engine-picker"><label for="use">Download with</label><span class="engine-select"><select id="use" aria-describedby="engine-note"><option value="">Automatic</option><option value="yt-dlp">yt-dlp</option><option value="aria2c">aria2c</option><option value="gallery-dl">gallery-dl</option><option value="streamlink">Streamlink</option><option value="N_m3u8DL-RE">N_m3u8DL-RE</option><option value="gdown">gdown (Google Drive)</option><option value="megatools">megatools (MEGA)</option><option value="tdl">tdl (Telegram)</option><option value="monolith">monolith (save page)</option><option value="ia">internetarchive</option><option value="hf">Hugging Face</option></select></span></div><div class="engine-picker"><label for="preset">Quality</label><span class="engine-select"><select id="preset"><option value="">Ask every time</option><option value="best">Best video</option><option value="1080">1080p video</option><option value="720">720p video</option><option value="mp3">Music MP3</option><option value="audio">Original audio</option></select></span></div><button class="btn torrent-open" type="button" id="open-torrent"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h7l2 2h9v11H3zM3 7V4h7l2 3"/></svg>Open .torrent file</button></div>
       <p class="engine-note" id="engine-note">Chooses the right tool for your link.</p>
       <section class="probe-log" id="probe-log" aria-label="Download activity" hidden><header class="probe-log-head"><span>Activity <small class="nums" id="log-count"></small></span><button class="link-btn" type="button" id="log-toggle" aria-expanded="false" aria-controls="log-full">Show all</button></header><div class="probe-preview" id="log-preview" aria-hidden="true"><div id="log-lines"></div></div><pre class="probe-full nums" id="log-full" aria-label="Full activity log" tabindex="0" hidden></pre><span class="sr" id="log-latest" role="status" aria-live="polite"></span></section>
       <p class="error" id="error" dir="auto" role="alert" hidden></p>
+      <div class="error-actions" id="error-actions" hidden><button class="btn" type="button" id="error-retry">Try again</button><button class="btn" type="button" id="error-copy">Copy error</button></div>
+
+      <section class="setup card" id="setup" aria-label="Preparing tools" hidden></section>
 
       <button class="strip card" type="button" id="strip" hidden></button>
 
       <form class="pick card" id="pick" hidden></form>
+
+      <div class="suggest card" id="suggest" hidden><span class="grow">Copied link <small id="suggest-url" dir="auto"></small></span><button class="btn primary" type="button" id="suggest-fetch">Fetch</button><button class="btn" type="button" id="suggest-close">Dismiss</button></div>
+
+      <section class="following card" id="following" aria-label="Following" hidden></section>
 
     </main>
 
@@ -41,9 +49,11 @@
         <input class="search" id="search" type="search" dir="auto" placeholder="Search downloads" aria-label="Search history" spellcheck="false" />
         <button class="link-btn" type="button" id="clear">Clear history</button>
       </header>
+      <nav class="seg filters" id="filters" aria-label="Filter saved downloads"><button type="button" data-kind="" aria-pressed="true">All</button><button type="button" data-kind="video" aria-pressed="false">Video</button><button type="button" data-kind="audio" aria-pressed="false">Audio</button><button type="button" data-kind="image" aria-pressed="false">Images</button><button type="button" data-kind="file" aria-pressed="false">Files</button></nav>
       <section id="downloads" hidden>
         <h2 class="section">In progress <span class="nums q-count" id="q-count"></span>
           <button class="link-btn" type="button" id="retry-all" hidden>Retry failed</button>
+          <label class="start-at">Start at <input type="time" id="start-at" /></label>
           <button class="link-btn" type="button" id="cancel-all">Cancel all</button>
         </h2>
         <ul class="list card" id="queue"></ul>
@@ -65,6 +75,12 @@
         <div class="setting">
           <label class="toggle"><input type="checkbox" id="fast" /><span>Faster downloads (aria2c)<small>Multiple connections per file, with automatic fallback. Unavailable with SOCKS proxies.</small></span></label>
         </div>
+        <div class="setting"><span>Downloads at once</span><select id="parallel" aria-label="Downloads at once"><option>1</option><option>2</option><option>3</option><option>4</option></select></div>
+        <div class="setting"><span>File names<small>Video and audio downloads</small></span><select id="naming" aria-label="File name format"><option value="">Title</option><option value="channel">Channel - Title</option><option value="date">Date - Title</option></select></div>
+        <div class="setting"><span>Theme</span><select id="theme" aria-label="Theme"><option value="">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
+        <div class="setting"><label class="toggle"><input type="checkbox" id="suggest-on" /><span>Suggest copied links<small>Offers to fetch a link when you return to the app.</small></span></label></div>
+        <div class="setting"><label class="toggle"><input type="checkbox" id="login-on" /><span>Open at login<small>Starts in the menu bar or notification area, so schedules and followed channels keep working.</small></span></label></div>
+        <div class="setting"><label class="toggle"><input type="checkbox" id="tray-on" /><span>Keep running when the window is closed<small>Stays in the menu bar (macOS) or notification area (Windows). Quit from its icon.</small></span></label></div>
         </div></section><section data-settings="connection" aria-label="Connection settings" hidden><div class="group card"><div class="setting"><span>Proxy<small>Downloads and media previews</small><small id="proxy-status"></small></span>
           <button class="btn" type="button" id="proxy-test" hidden>Test</button>
           <select id="proxy-type" aria-label="Proxy type"><option value="">None</option><option value="http">HTTP</option><option value="socks5">SOCKS5</option></select>
@@ -115,6 +131,12 @@
       <div class="sites-results"><span id="sites-count" class="nums" role="status"></span><span id="sites-status" aria-live="polite"></span></div>
       <ul class="sites-list" id="sites-list" aria-label="Supported sources"></ul>
       <footer class="sites-footer"><p>Availability depends on the site, tool version and your sign-in. Other live sites may need manual tool selection.</p><div><button class="link-btn" type="button" data-docs="https://github.com/mikf/gallery-dl/blob/master/docs/supportedsites.md">All gallery sites ↗</button><button class="link-btn" type="button" data-docs="https://streamlink.github.io/plugins.html">All live sites ↗</button></div></footer>
+    </dialog>
+    <dialog class="card ask warn-dialog" id="warn" aria-labelledby="warn-head">
+      <h2 id="warn-head">Saved with warnings</h2>
+      <p class="ask-note" id="warn-title" dir="auto"></p>
+      <ul id="warn-list"></ul>
+      <form class="ask-row" method="dialog"><span class="grow"></span><button class="btn primary">Close</button></form>
     </dialog>
     <dialog class="card ask" id="cookie-ask">
       <h2>Sign-in needed</h2>

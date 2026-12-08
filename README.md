@@ -63,6 +63,9 @@ For restricted sites, configure **Settings → Connection** to import browser co
 - **Connection controls:** HTTP/SOCKS5 proxies and browser-cookie import. Preview images also use the selected proxy; aria2c itself requires HTTP or a direct connection.
 - **Activity logs:** a rolling, fading preview with an expandable, scrollable view of the latest 2,000 lines per link.
 - **Managed tools:** installed versions, download/update controls, repository links and explanations of when each tool is needed.
+- **Menu bar / tray panel:** add links, choose quality, pause or cancel downloads and open saved files without the main window. Optional open at login.
+- **Queue tools:** 1–4 downloads at once, a scheduled start, quality presets, several links in one paste, and trimming a single video.
+- **Following:** watch channels and playlists for new videos, with a notification and optional automatic download.
 - **Desktop integration:** light/dark appearance, right-to-left titles, completion notifications and automatic app updates through Velopack.
 
 ## Download tools
@@ -76,6 +79,12 @@ For restricted sites, configure **Settings → Connection** to import browser co
 | [gallery-dl](https://github.com/mikf/gallery-dl) | Image galleries and collections. Installed on demand. |
 | [Streamlink](https://github.com/streamlink/streamlink) | Records supported live streams. Installed on demand. |
 | [N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE) | Unencrypted HLS/DASH links. Installed on demand. |
+| [gdown](https://github.com/wkentaro/gdown) | Public Google Drive files and folders. Installed on demand. |
+| [megatools](https://github.com/megous/megatools) | MEGA links. On macOS, install it with Homebrew. |
+| [tdl](https://github.com/iyear/tdl) | Telegram message links, after a one-time sign-in. Installed on demand. |
+| [monolith](https://github.com/Y2Z/monolith) | Saves a web page as one HTML file. Installed on demand. |
+| [internetarchive](https://github.com/jjjake/internetarchive) | Internet Archive items. Installed on demand. |
+| [huggingface_hub](https://github.com/huggingface/huggingface_hub) | Hugging Face models, datasets and spaces. Installed on demand. |
 | [uv](https://github.com/astral-sh/uv) | Installs the optional Python tools and their runtime. |
 
 Some tools use pinned, checksum-verified builds; **Update** reinstalls the configured build. Site support depends on the tool version, the URL and your sign-in permissions. Torrent peers can see your IP address; seeding stops after completion. Encrypted manifests are rejected.
@@ -90,7 +99,7 @@ Some tools use pinned, checksum-verified builds; **Update** reinstalls the confi
 
 **How do I use a proxy?** Set it in **Settings → Connection**, then use **Test**. The proxy applies to media previews as well as supported download tools. For aria2c files and torrents, use an HTTP proxy or a direct connection; SOCKS proxies disable yt-dlp acceleration.
 
-**How do I adjust download speed?** Open **Settings → aria2c**. Connections and splits control parallel transfer requests; speed limits use KiB/s, with `0` meaning unlimited. Each field has a help hint. Changes apply to new downloads; the queue processes one normal download at a time.
+**How do I adjust download speed?** Open **Settings → aria2c**. Connections and splits control parallel transfer requests; speed limits use KiB/s, with `0` meaning unlimited. Each field has a help hint. Changes apply to new downloads; set how many downloads run at once in **Settings → Downloads**.
 
 ## Build from source
 
@@ -98,7 +107,7 @@ Use Node.js 22+, Rust (the toolchain is pinned in `src-tauri/rust-toolchain.toml
 
 ```sh
 npm ci
-npm run tauri dev
+npm run dev          # a separate "dev" app with its own data
 ```
 
 Run checks:

@@ -3,7 +3,8 @@
   "identifier": "default",
   "description": "Capability for the main window",
   "windows": [
-    "main"
+    "main",
+    "mini"
   ],
   "permissions": [
     "core:default",
@@ -19,6 +20,8 @@
         }
       ]
     },
-    "notification:default"
+    "notification:default",
+    "clipboard-manager:allow-read-text",
+    "core:app:allow-set-app-theme"
   ]
 }

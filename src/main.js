@@ -2,7 +2,7 @@ import { supportedSources } from "./supported-sources.js";
 import { toolVersion } from "./tool-version.js";
 
 const { invoke } = window.__TAURI__.core;
-const { listen } = window.__TAURI__.event;
+const { listen, emit } = window.__TAURI__.event;
 const { opener, notification } = window.__TAURI__;
 const isMac = navigator.userAgent.includes("Mac");
 const finder = isMac ? "Show in Finder" : "Show in folder";
@@ -16,6 +16,8 @@ const ICON = {
   alert: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4m0 4h.01"/></svg>',
   play: '<svg viewBox="0 0 24 24"><path d="m7 4 13 8-13 8z"/></svg>',
   folder: '<svg viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>',
+  copy: '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/></svg>',
+  up: '<svg viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>',
   chev: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
 };
 
@@ -29,6 +31,8 @@ const load = (k) => { try { return JSON.parse(store(k)); } catch {} };
 
 let nextId = 1;
 let toolsBusy = true;
+let startAt = 0; // scheduled start of the queue
+try { startAt = Number(localStorage.startAt) || 0; } catch {}
 const items = []; // this session's queue: queued, active or failed; done ones move to history
 let batch = 0, finished = 0; // "n of m" since the queue last emptied
 let saved = null; // last finished download, shown in the strip for a few seconds
@@ -191,13 +195,20 @@ function buildChoices() {
 }
 
 function renderPick() {
+  // a chosen preset skips the quality screen
+  if ($("#preset").value) {
+    enqueueInfo(presetItem($("#preset").value));
+    form.link.value = "";
+    return closePick();
+  }
   pick.dataset.step = "pick";
   buildChoices();
   const subs = Object.keys(info.subtitles ?? {}).filter((l) => l !== "live_chat");
   const auto = Object.entries(info.automatic_captions ?? {});
   const list = info._type === "playlist";
+  const last = Math.max(0, choices.findIndex((c) => `${c.group}|${c.q}` === store("quality")));
   const opt = (c, i) => `
-    <label class="opt"><input type="radio" name="q" value="${i}" ${i ? "" : "checked"} />
+    <label class="opt"><input type="radio" name="q" value="${i}" ${i === last ? "checked" : ""} />
       <span class="q">${esc(c.q)}</span><span class="d">${c.d[0] ? `<i class="tag">${esc(c.d[0])}</i>` : ""}${c.d.slice(1).filter(Boolean).map((x) => `<span>${esc(x)}</span>`).join("")}</span><span class="s nums">${c.size ? mb(c.size) : ""}</span></label>`;
   const group = (g) => choices.map((c, i) => (c.group === g ? opt(c, i) : "")).join("");
   const toggle = (name, label) => `<label class="toggle"><input type="checkbox" name="${name}" ${opts[name] ? "checked" : ""} /><span>${label}</span></label>`;
@@ -225,6 +236,7 @@ function renderPick() {
             ${auto.length ? `<select name="auto" aria-label="Auto-generated subtitles"><option value="">Auto-generated: none</option>
               ${auto.map(([l, f]) => `<option value="${esc(l)}" ${l === opts.auto ? "selected" : ""}>${esc(f[0]?.name ?? l)}</option>`).join("")}</select>` : ""}
           </fieldset>` : ""}
+          ${list ? "" : `<fieldset class="trim"><legend>Trim</legend><label>From <input class="search nums" name="from" placeholder="0:00" /></label><label>To <input class="search nums" name="to" placeholder="end" /></label></fieldset>`}
           <fieldset><legend>Options</legend>
             ${subs.length || auto.length || list ? toggle("embed", "Embed subtitles in video") : ""}
             ${list ? toggle("number", "Number files by playlist order") : ""}
@@ -305,6 +317,11 @@ document.addEventListener("pointerdown", (e) => { const d = pick.querySelector("
 pick.addEventListener("submit", (e) => {
   e.preventDefault();
   if (pick.dataset.step === "list") return; // Enter in the list's search field
+  if (pick.dataset.step === "batch") {
+    if (toolsBusy) return nudgeSetup();
+    queueBatch(pick.batch);
+    return closePick();
+  }
   if (pick.dataset.step === "file" || pick.dataset.step === "gallery") {
     const g = pick.dataset.step === "gallery";
     enqueue({ ...pick.file, label: g ? "Images" : "File", tool: g ? "gallery-dl" : pick.file.tool ?? "aria2c", opts: null });
@@ -331,12 +348,23 @@ pick.addEventListener("submit", (e) => {
     return closePick();
   }
   const { c, subs, autoLang, has } = readPick();
+  const times = [pick.from, pick.to].map((x) => x?.value.trim() ?? "");
+  const bad = times.findIndex((t) => t && !/^(\d+:){0,2}\d+(\.\d+)?$/.test(t));
+  if (bad >= 0) {
+    pick.querySelector(".opts").open = true;
+    const field = bad ? pick.to : pick.from;
+    field.setCustomValidity("Use seconds or h:mm:ss");
+    field.reportValidity();
+    field.oninput = () => field.setCustomValidity("");
+    return;
+  }
   // remember the toggles that exist for this video; keep the others as they were
   for (const n of ["metadata", "embed", "thumbnail", "sponsors", "autosubs", "number"]) if (pick[n]) opts[n] = has(n);
   Object.assign(opts, { container: pick.container.value, afmt: pick.afmt.value });
   if (pick.querySelector("[name=sub], [name=auto]")) Object.assign(opts, { subs, auto: autoLang });
   if (pick.sublang) opts.lang = pick.sublang.value;
   store("opts", JSON.stringify(opts));
+  store("quality", `${c.group}|${c.q}`);
   const it = {
     label: c.audio ? (c.convert ? opts.afmt.toUpperCase() : "Audio") : `${c.q === "Best" ? c.d.find((value) => /^\d+p$/.test(value)) ?? c.q : c.q} · ${opts.container.toUpperCase()}`,
     size: c.size,
@@ -352,8 +380,16 @@ pick.addEventListener("submit", (e) => {
       thumbnail: has("thumbnail") || (!!c.audio && !["wav", "webm"].includes(c.convert ? opts.afmt : c.ext)),
       metadata: has("metadata") || !!c.audio,
       sponsors: has("sponsors"),
+      section: times.some(Boolean) ? `*${times[0] || "0"}-${times[1] || "inf"}` : "",
     },
   };
+  enqueueInfo(it);
+  form.link.value = "";
+  closePick();
+});
+
+// Queues the video or the selected playlist entries on screen with the given quality
+function enqueueInfo(it) {
   if (info._type !== "playlist") enqueue({ ...it, url: infoUrl, title: info.title ?? infoUrl, thumb: info.thumbnail ?? info.thumbnails?.at(-1)?.url });
   else {
     // each video is its own queue item, saved in a folder named after the playlist
@@ -364,18 +400,87 @@ pick.addEventListener("submit", (e) => {
       opts: { ...it.opts, prefix: has("number") ? `${String(Number.isInteger(e.playlist_index) ? e.playlist_index : pl.entries.indexOf(e) + 1).padStart(width, "0")} - ` : "" },
     })));
   }
-  form.link.value = "";
+}
+
+const PRESETS = {
+  best: ["Best video", "bv*+ba/b"],
+  1080: ["1080p video", "bv*[height<=1080]+ba/b[height<=1080]"],
+  720: ["720p video", "bv*[height<=720]+ba/b[height<=720]"],
+  mp3: ["Music MP3", "ba/b", true, "mp3"],
+  audio: ["Original audio", "ba[ext=m4a]/ba/b", true],
+};
+function presetItem(key) {
+  const [label, format, audio = false, convert = ""] = Array.isArray(key) ? key : PRESETS[key] ?? PRESETS.best;
+  return { label, size: 0, opts: { format, container: opts.container, convert, audio, subs: [], auto_subs: false, embed_subs: false, thumbnail: audio, metadata: true, sponsors: false, prefix: "" } };
+}
+$("#preset").value = store("preset") ?? "";
+$("#preset").addEventListener("change", () => store("preset", $("#preset").value));
+
+// Several links at once: each is queued with the chosen preset (best video when set to ask)
+const linksIn = (text) => [...new Set((text ?? "").split(/\s+/).filter((l) => /^(https?:\/\/|magnet:)\S+$/.test(l)))];
+function batchPick(links) {
+  show("download");
   closePick();
+  errorEl.hidden = true;
+  pick.dataset.step = "batch";
+  pick.batch = links;
+  const quality = (PRESETS[$("#preset").value] ?? PRESETS.best)[0];
+  pick.innerHTML = `<header class="pick-head"><b class="list-title">${links.length} links · ${quality}</b>${btn("close", "Close", ICON.stop)}</header>
+    <div class="list entries">${links.map((l) => `<div class="batch-link" dir="auto">${esc(l)}</div>`).join("")}</div>
+    <footer class="pick-foot"><span class="grow"></span><button class="key" type="submit">Download ${links.length}</button></footer>`;
+  pick.hidden = false;
+  renderHistory();
+}
+async function queueBatch(links, quality = $("#preset").value, title) {
+  const preset = presetItem(quality);
+  const queued = [], skipped = [];
+  for (const url of links) {
+    const tool = await invoke("route", { url });
+    if (tool === "yt-dlp") queued.push({ ...preset, opts: { ...preset.opts }, url, title: title ?? url });
+    else if (tool === "aria2c" || tool === "N_m3u8DL-RE" || EXTRA.includes(tool)) queued.push({ url, title: decodeURIComponent(url.split(/[?#]/)[0].split("/").at(-1) || url), tool, label: "File", opts: null });
+    else skipped.push(url);
+  }
+  enqueue(...queued);
+  if (skipped.length) {
+    errorEl.textContent = `Add these one at a time (gallery, live, Spotify or Suno): ${skipped.join("  ")}`;
+    errorEl.hidden = false;
+  }
+  return skipped;
+}
+
+// the menu bar / tray panel sends links here and shows the queue
+const reportMini = () => emit("mini-state", items.map(({ id, title, status, progress, live, tool, p }) => ({
+  id, title, status, progress, live,
+  pausable: !live && tool !== "N_m3u8DL-RE",
+  detail: status === "active" && p ? [p.speed && `${mb(p.speed)}/s`, p.eta != null && eta(p.eta)].filter(Boolean).join(" · ") : "",
+})));
+listen("mini-hello", () => { emit("mini-proxy", proxy()); reportMini(); });
+listen("mini-open", async ({ payload }) => { await invoke("open_main"); take(payload); });
+listen("mini-add", async ({ payload: { links, quality, title } }) => {
+  const skipped = await queueBatch(links, quality, title);
+  // galleries, live, Spotify and Suno need their own screen
+  if (skipped.length === 1 && links.length === 1) {
+    errorEl.hidden = true;
+    await invoke("open_main");
+    take(skipped[0]);
+  } else if (skipped.length) invoke("open_main");
 });
 
 const errorEl = $("#error");
 $("#open-torrent").addEventListener("click", async () => {
-  if (toolsBusy) { errorEl.textContent = "Tools are being prepared. Please try again when they’re ready."; errorEl.hidden = false; return; }
+  if (toolsBusy) return nudgeSetup();
   try {
     const path = await window.__TAURI__.dialog.open({ multiple: false, filters: [{ name: "Torrent file", extensions: ["torrent"] }] });
-    if (path) { errorEl.hidden = true; resetProbeLog(); infoUrl = path; await torrentPick(path); }
+    if (path) await openTorrent(path);
   } catch (error) { errorEl.innerHTML = errHtml(error); errorEl.hidden = false; }
 });
+async function openTorrent(path) {
+  if (toolsBusy) return nudgeSetup();
+  errorEl.hidden = true;
+  resetProbeLog();
+  infoUrl = path;
+  await torrentPick(path);
+}
 $("#use").addEventListener("change", () => {
   $("#engine-note").textContent = TOOLS[$("#use").value]?.[0] ?? "Chooses the right tool for your link.";
 });
@@ -431,16 +536,45 @@ $("#log-toggle").addEventListener("click", () => {
 listen("probe-log", (e) => appendProbeLog(e.payload));
 const fetchBtn = $("#fetch");
 let probeId = 0; // the running fetch; a newer one makes older results stale
+// Cancel shows while a link is being read; every fetch path marks the button busy
+const cancelBtn = $("#fetch-cancel");
+new MutationObserver(() => (cancelBtn.hidden = !fetchBtn.classList.contains("busy"))).observe(fetchBtn, { attributeFilter: ["class"] });
+cancelBtn.addEventListener("click", () => {
+  invoke("cancel", { id: probeId });
+  probeId = 0;
+  fetchBtn.classList.remove("busy");
+  fetchBtn.textContent = "Find download";
+  logEl.hidden = true;
+  if (pl) closePick();
+});
+new MutationObserver(() => ($("#error-actions").hidden = errorEl.hidden)).observe(errorEl, { attributeFilter: ["hidden"] });
+$("#error-retry").addEventListener("click", () => form.requestSubmit());
+$("#error-copy").addEventListener("click", () => navigator.clipboard.writeText(errorEl.innerText).catch(() => {}));
+
+// Dropping a link or a .torrent file anywhere fetches it
+function take(text) {
+  const links = linksIn(text);
+  if (links.length > 1) return batchPick(links);
+  const url = text?.trim().split(/\r?\n/)[0];
+  if (!/^(https?:\/\/|magnet:)\S+$/.test(url ?? "")) return;
+  show("download");
+  form.link.value = url;
+  form.requestSubmit();
+}
+document.addEventListener("dragover", (e) => e.preventDefault());
+document.addEventListener("drop", (e) => { e.preventDefault(); take(e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain")); });
+listen("tauri://drag-drop", ({ payload }) => {
+  const path = payload.paths?.find((p) => /\.torrent$/i.test(p));
+  if (!path) return;
+  show("download");
+  openTorrent(path);
+});
 let got = 0; // lines the running fetch has sent
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
   const url = form.link.value.trim();
   errorEl.hidden = true;
-  if (toolsBusy) {
-    errorEl.textContent = "Tools are being prepared. Please try again when they’re ready.";
-    errorEl.hidden = false;
-    return;
-  }
+  if (toolsBusy) return nudgeSetup();
   if (!url) {
     form.classList.remove("shake");
     void form.offsetWidth; // restart the animation
@@ -452,7 +586,7 @@ form.addEventListener("submit", async (e) => {
   infoUrl = url;
   // Direct files, torrents and galleries skip the video probe; the tool selector overrides routing.
   const use = $("#use").value || (await invoke("route", { url }));
-  if (use === "N_m3u8DL-RE") return filePick(url, use);
+  if (use === "N_m3u8DL-RE" || EXTRA.includes(use)) return filePick(url, use);
   if (use === "aria2c") return isTorrent(url) ? torrentPick(url) : filePick(url);
   if (use === "gallery-dl") return galleryPick(url, !!$("#use").value);
   if (use === "streamlink") return livePick(url, !!$("#use").value);
@@ -512,7 +646,7 @@ function filePick(url, tool = "aria2c") {
   probeId = 0;
   closePick();
   fetchBtn.classList.remove("busy");
-  fetchBtn.textContent = "Fetch";
+  fetchBtn.textContent = "Find download";
   logEl.hidden = true;
   let name = url;
   try {
@@ -771,7 +905,7 @@ function openList(tab) {
   info = null;
   pick.dataset.step = "list";
   pick.innerHTML = `
-    <header class="pick-head"><b class="list-title" dir="auto"></b>${btn("close", "Close", ICON.stop)}</header>
+    <header class="pick-head"><b class="list-title" dir="auto"></b>${pl.music ? "" : `<button class="btn" type="button" data-act="follow">Follow</button>`}${btn("close", "Close", ICON.stop)}</header>
     ${pl.tab ? `<nav class="seg">${Object.entries(TABS).map(([t, l]) => `<button type="button" data-tab="${t}" aria-pressed="${t === pl.tab}">${l}</button>`).join("")}</nav>` : ""}
     <div class="list-bar">
       <input class="search" type="search" name="find" dir="auto" placeholder="Search" aria-label="Search videos" spellcheck="false" />
@@ -792,8 +926,9 @@ function addEntry(e) {
   const i = pl.entries.push(e) - 1;
   if (!pl.title) pick.querySelector(".list-title").textContent = pl.title = e.playlist_title ?? e.playlist ?? "";
   const off = dead(e);
-  const el = row("label", `item entry${off ? " dead" : ""}`, off ? null : thumbOf(e), e.title ?? e.url,
-    [e.duration && dur(e.duration), locked(e) && "🔒 Members", off && "Unavailable"], `<input type="checkbox" value="${i}" ${off ? "disabled" : ""} />`);
+  const had = history.some((h) => h.url === (e.webpage_url ?? e.url));
+  const el = row("label", `item entry${off ? " dead" : ""}${had ? " had" : ""}`, off ? null : thumbOf(e), e.title ?? e.url,
+    [e.duration && dur(e.duration), locked(e) && "🔒 Members", off && "Unavailable", had && "Downloaded"], `<input type="checkbox" value="${i}" ${off ? "disabled" : ""} />`);
   el.hidden = !matches(e);
   pick.querySelector(".entries").append(el);
   // shortcut: recounts per entry; batch with requestAnimationFrame if huge channels feel slow
@@ -822,8 +957,9 @@ pick.addEventListener("click", (e) => {
   if (t.dataset.tab) return t.dataset.tab !== pl.tab && fetchLink(`${pl.base}/${t.dataset.tab}`, { base: pl.base, tab: t.dataset.tab });
   const act = t.dataset.act;
   if (act === "stop-list") invoke("cancel", { id: probeId });
+  if (act === "follow") follow(t, pl.base ? `${pl.base}/${pl.tab}` : infoUrl);
   if (act === "all" || act === "none") {
-    for (const c of pick.querySelectorAll(".entry:not([hidden]) input:not(:disabled)")) c.checked = act === "all";
+    for (const c of pick.querySelectorAll(".entry:not([hidden]) input:not(:disabled)")) c.checked = act === "all" && !c.closest(".had");
     recount();
   }
   if (act === "next") {
@@ -835,6 +971,12 @@ pick.addEventListener("click", (e) => {
 });
 
 // pasting a URL fetches right away
+form.link.addEventListener("paste", (e) => {
+  const links = linksIn(e.clipboardData?.getData("text"));
+  if (links.length < 2) return;
+  e.preventDefault();
+  batchPick(links);
+});
 form.link.addEventListener("paste", () => setTimeout(() => /^(https?:\/\/|magnet:)\S+$/.test(form.link.value.trim()) && form.requestSubmit()));
 
 /* Queue: one download at a time */
@@ -842,6 +984,7 @@ form.link.addEventListener("paste", () => setTimeout(() => /^(https?:\/\/|magnet
 function enqueue(...its) {
   for (const it of its) {
     Object.assign(it, { id: nextId++, status: "queued", progress: 0, p: null, dir: it.dir ?? dir });
+    if (it.opts) it.opts = { ...it.opts, naming: store("naming") ?? "" };
     items.push(it);
     batch++;
   }
@@ -853,17 +996,25 @@ function enqueue(...its) {
 // file name for a recording: "Channel 2026-11-11 21-05-09", local time; set at start, so a retry gets a fresh name
 const stamp = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${d.toTimeString().slice(0, 8).replaceAll(":", "-")}`;
 
+// "master.m3u8" says nothing, so such a stream is named after its site
+function streamName(it) {
+  let name = it.title.replace(/\.(m3u8|mpd)$/i, "");
+  if (/^(index|master|playlist|manifest|stream)?$/i.test(name) || name.includes("://")) try { name = new URL(it.url).hostname; } catch { name = "Stream"; }
+  return `${name.slice(0, 60)} ${stamp()}`;
+}
+
 async function pump() {
   if (toolsBusy) return;
   // live recordings run alongside the one-at-a-time queue
-  const busy = items.some((i) => i.status === "active" && !i.live);
-  const it = items.find((i) => i.status === "queued" && (i.live || !busy));
+  const full = items.filter((i) => i.status === "active" && !i.live).length >= Number($("#parallel").value);
+  const waiting = startAt > Date.now();
+  const it = items.find((i) => i.status === "queued" && (i.live || (!full && !waiting)));
   if (!it) return;
   Object.assign(it, { status: "active", p: null, engine: it.tool ?? "yt-dlp", started: Date.now() });
   pump();
   try {
     await invoke("download", { id: it.id, url: it.url, dir: it.dir ?? dir, proxy: proxy(), aria2Options: aria2Options(), opts: it.opts, tool: it.tool ?? "yt-dlp", fast: $("#fast").checked, files: it.files ?? null,
-      quality: it.quality ?? null, name: it.live ? `${it.author} ${stamp()}` : it.name ?? null, minutes: it.minutes ?? null });
+      quality: it.quality ?? null, name: it.live ? `${it.author} ${stamp()}` : it.tool === "N_m3u8DL-RE" ? streamName(it) : it.name ?? null, minutes: it.minutes ?? null });
   } catch (e) {
     fail(it, e);
     pump();
@@ -893,7 +1044,7 @@ async function notify(title, body) {
 
 function itemBadges(it) {
   const format = it.container ?? it.path?.match(/\.([a-z0-9]{2,5})$/i)?.[1];
-  const values = [...(it.label ?? "").split(/\s*·\s*/), format?.toUpperCase(), it.size != null ? mb(it.size) : ""];
+  const values = [...(it.label ?? "").split(/\s*·\s*/), format?.toUpperCase(), it.size ? mb(it.size) : ""];
   const engine = it.engine ?? it.tool;
   return [...new Set(values.filter(Boolean))].map((value) => `<span class="file-badge">${esc(value)}</span>`).join("") +
     (engine ? `<span class="file-badge engine-tag">${esc(engine)}</span>` : "");
@@ -906,7 +1057,7 @@ function metaOf(it) {
   if (!p) return ["Starting…"];
   if (p.message) return [esc(p.message)];
   if (p.live) return [`LIVE ● ${dur(p.elapsed)}`, mb(p.downloaded_bytes), it.minutes && `stops at ${it.minutes} min`];
-  if (p.files_done) return [`${p.files_done} of ${plural(it.count, "file")}`];
+  if (p.files_done) return [it.count ? `${p.files_done} of ${plural(it.count, "file")}` : plural(p.files_done, "file")];
   const total = p.total_bytes ?? p.total_bytes_estimate;
   // torrents: "Seeds 12 · Peers 40 · ↑ 0.1 MB/s · ratio 0.1"
   const swarm = p.seeds != null && [`Seeds ${p.seeds}`, `Peers ${p.peers ?? 0}`, p.up && `↑ ${mb(p.up)}/s`, p.ratio != null && `ratio ${p.ratio.toFixed(1)}`];
@@ -916,8 +1067,9 @@ function metaOf(it) {
 function rowEl(it) {
   const active = it.status === "active";
   const right = `<span class="percent nums">${active && !it.live ? `${Math.floor(it.progress)}%` : ""}</span><span class="actions">` +
-    (it.status === "failed" ? btn("retry", "Try again", ICON.retry) + btn("dismiss", "Dismiss", ICON.stop)
-      : (active && !it.live ? btn("pause", "Pause", ICON.pause) : it.status === "paused" ? btn("resume", "Resume", ICON.play) : "") +
+    (it.status === "failed" ? btn("retry", "Try again", ICON.retry) + btn("copy", "Copy error", ICON.copy) + btn("dismiss", "Dismiss", ICON.stop)
+      : (it.status === "queued" && items.indexOf(it) > 0 ? btn("up", "Move up", ICON.up) : "") +
+        (active && !it.live && it.tool !== "N_m3u8DL-RE" ? btn("pause", "Pause", ICON.pause) : it.status === "paused" ? btn("resume", "Resume", ICON.play) : "") +
         btn("stop", it.live && active ? "Stop recording" : active ? "Stop download" : "Remove from queue", ICON.stop)) + "</span>";
   const li = row("li", `item ${it.status}`, it.thumb, it.title, metaOf(it), right, `<span class="item-badges">${itemBadges(it)}</span>${active ? '<span class="tube"></span>' : ""}`);
   li.dataset.id = it.id;
@@ -934,11 +1086,19 @@ function renderStatus() {
   const badge = $("#badge");
   badge.className = `badge nums${failed && !act ? " failed" : ""}`;
   badge.textContent = act ? `${Math.floor(act.progress)}%` : "";
+  // speed of everything running, and time left for the downloads whose size is known
+  const running = items.filter((i) => i.status === "active" && !i.live && i.p);
+  const speed = running.reduce((a, i) => a + (i.p.speed ?? 0), 0);
+  const left = running.reduce((a, i) => a + Math.max(0, (i.p.total_bytes ?? i.p.total_bytes_estimate ?? 0) - (i.p.downloaded_bytes ?? 0)), 0);
+  const total = speed ? [`${mb(speed)}/s`, left && eta(left / speed)].filter(Boolean).join(" · ") : "";
+  $("#q-count").textContent = [batch > 1 && `${finished} / ${batch}`, total, startAt > Date.now() && "scheduled"].filter(Boolean).join(" · ");
+  reportMini();
+  invoke("tray_status", { text: act ? `${Math.floor(act.progress)}%` : "" }).catch(() => {});
   strip.className = `strip card ${act ? "busy" : failed ? "failed" : saved ? "done" : ""}`;
   strip.style.setProperty("--p", `${act?.progress ?? 0}%`);
   strip.hidden = !act && !failed && !saved;
   if (act) strip.innerHTML = `${ICON.down}<span class="grow" dir="auto">${esc(act.title)}</span>
-    <span class="sub nums">${finished + 1} of ${batch} · ${Math.floor(act.progress)}%</span>${ICON.chev}`;
+    <span class="sub nums">${finished + 1} of ${batch} · ${Math.floor(act.progress)}%${total ? ` · ${total}` : ""}</span>${ICON.chev}`;
   else if (failed) strip.innerHTML = `${ICON.alert}<span class="grow">${failed} failed</span><span>Review</span>${ICON.chev}`;
   else if (saved) strip.innerHTML = `${ICON.check}<span class="grow" dir="auto">Saved · ${esc(saved.title)}</span><span class="sub">${finder}</span>`;
 }
@@ -951,25 +1111,48 @@ function retryFailed(which = () => true) {
 }
 $("#retry-all").addEventListener("click", () => retryFailed());
 // drop everything waiting, then stop the active one; its "cancelled" event removes it
-$("#cancel-all").addEventListener("click", () => {
+// destructive buttons need a second click
+function twice(button, work) {
+  const label = button.textContent;
+  let armed;
+  button.addEventListener("click", () => {
+    if (!armed) {
+      button.textContent = "Click again to confirm";
+      armed = setTimeout(() => { armed = null; button.textContent = label; }, 3000);
+      return;
+    }
+    clearTimeout(armed);
+    armed = null;
+    button.textContent = label;
+    work();
+  });
+}
+twice($("#cancel-all"), () => {
   for (const i of items.filter((i) => i.status !== "active")) {
     items.splice(items.indexOf(i), 1);
     batch--;
     if (i.status === "failed") finished--;
   }
-  const act = items.find((i) => i.status === "active");
-  if (act) invoke("cancel", { id: act.id });
+  for (const i of items.filter((i) => i.status === "active")) invoke("cancel", { id: i.id });
   renderQueue();
 });
 
 function renderQueue() {
   if (!items.length) batch = finished = 0;
-  $("#q-count").textContent = batch > 1 ? `${finished} / ${batch}` : "";
   $("#retry-all").hidden = !items.some((i) => i.status === "failed");
   queue.replaceChildren(...items.map(rowEl));
   $("#downloads").hidden = !items.length;
   renderStatus();
   renderHistory();
+  store("queue", JSON.stringify(items.filter((i) => !i.live).map(({ p, pausing, ...i }) => i)));
+}
+
+// unfinished downloads from the last session come back paused (failed ones stay failed)
+function restoreQueue() {
+  items.push(...(load("queue") ?? []).map((i) => ({ ...i, p: null, status: i.status === "failed" ? "failed" : "paused" })));
+  nextId = Math.max(0, ...items.map((i) => i.id)) + 1;
+  batch = items.length;
+  finished = items.filter((i) => i.status === "failed").length;
 }
 
 let savedTimer;
@@ -992,12 +1175,12 @@ listen("dl", ({ payload: ev }) => {
     if (p.percent != null) it.progress = p.percent;
     else if (total) it.progress = Math.min(100, (p.downloaded_bytes / total) * 100);
     // galleries count files, against the number the preview found
-    if (p.files_done) it.progress = Math.min(100, (p.files_done / it.count) * 100);
+    if (p.files_done && it.count) it.progress = Math.min(100, (p.files_done / it.count) * 100);
     if (p.live) it.size = p.downloaded_bytes;
     const li = queue.querySelector(`[data-id="${it.id}"]`);
     if (li) {
       li.style.setProperty("--p", `${it.progress}%`);
-      li.querySelector(".percent").textContent = it.live ? "" : `${Math.floor(it.progress)}%`;
+      li.querySelector(".percent").textContent = it.live || p.unsized ? "" : `${Math.floor(it.progress)}%`;
       li.querySelector(".meta").innerHTML = metaHtml(metaOf(it));
       li.querySelector(".item-badges").innerHTML = itemBadges(it);
     }
@@ -1014,7 +1197,7 @@ listen("dl", ({ payload: ev }) => {
       saved = { title: it.title, path: ev.path };
       clearTimeout(savedTimer);
       savedTimer = setTimeout(() => { saved = null; renderStatus(); }, 6000);
-      history.unshift({ title: it.title, thumb: it.thumb, path: ev.path, label: it.label, size: ev.size ?? it.size, estimated: ev.size == null, at: Date.now(), warnings: ev.warnings, url: it.url, tool: it.tool ?? "yt-dlp", engine: it.engine, elapsed: it.started ? Date.now() - it.started : null, container: it.opts?.audio ? it.opts.convert || null : it.opts?.container });
+      history.unshift({ title: it.title, thumb: it.thumb, path: ev.path, label: it.label, size: ev.size ?? (it.size || null), estimated: ev.size == null, at: Date.now(), warnings: ev.warnings, url: it.url, tool: it.tool ?? "yt-dlp", engine: it.engine, elapsed: it.started ? Date.now() - it.started : null, container: it.opts?.audio ? it.opts.convert || null : it.opts?.container });
       saveHistory();
       notify("Download finished", it.title);
     }
@@ -1025,15 +1208,23 @@ listen("dl", ({ payload: ev }) => {
 
 queue.addEventListener("click", (e) => {
   const b = e.target.closest("[data-act]");
-  if (!b) return;
-  const it = items.find((i) => i.id === Number(b.closest(".item").dataset.id));
-  const act = b.dataset.act;
+  if (b) queueAction(Number(b.closest(".item").dataset.id), b.dataset.act);
+});
+listen("mini-act", ({ payload: { id, act } }) => queueAction(id, act));
+
+function queueAction(id, act) {
+  const it = items.find((i) => i.id === id);
+  if (!it) return;
   if (act === "stop" && it.status === "active") return invoke("cancel", { id: it.id });
   if (act === "pause") {
     it.pausing = true;
     return invoke("cancel", { id: it.id });
   }
-  if (act === "resume") it.status = "queued";
+  if (act === "copy") return navigator.clipboard.writeText(String(it.error)).catch(() => {});
+  if (act === "up") {
+    const i = items.indexOf(it);
+    [items[i - 1], items[i]] = [items[i], items[i - 1]];
+  } else if (act === "resume") it.status = "queued";
   else if (act === "retry") {
     Object.assign(it, { status: "queued", error: null });
     finished--;
@@ -1044,7 +1235,7 @@ queue.addEventListener("click", (e) => {
   }
   pump();
   renderQueue();
-});
+}
 
 /* History */
 
@@ -1055,12 +1246,36 @@ function saveHistory() {
   renderHistory();
 }
 
+let gone = new Set(); // saved paths that are no longer on disk
+async function checkFiles() {
+  const paths = history.map((h) => h.path);
+  const flags = await invoke("missing", { paths }).catch(() => []);
+  gone = new Set(paths.filter((_, i) => flags[i]));
+  renderHistory();
+}
+addEventListener("focus", checkFiles);
+$("[data-page=library]").addEventListener("click", checkFiles);
+
+// a local .torrent's cached copy isn't a link worth keeping
+const isLink = (url) => /^(https?:|magnet:)/.test(url ?? "");
+function again(h) {
+  // a Spotify song is a YouTube Music search: go straight to the audio choices instead of listing the results
+  if (!h.url.startsWith("https://music.youtube.com/search?")) return take(h.url);
+  if (toolsBusy) { show("download"); return nudgeSetup(); }
+  show("download");
+  closePick();
+  infoUrl = h.url;
+  info = { music: true, title: h.title, thumbnail: h.thumb, uploader: "Spotify" };
+  renderPick();
+}
+
 const histEl = (h, i) => {
-  const actions = `<span class="actions">${btn("open", "Open", ICON.play)}${btn("reveal", finder, ICON.folder)}${btn("remove", "Remove from history", ICON.stop)}</span>`;
+  const lost = gone.has(h.path);
+  const actions = `<span class="actions">${lost ? "" : btn("open", "Open", ICON.play) + btn("reveal", finder, ICON.folder)}${isLink(h.url) ? btn("again", "Download again", ICON.down) + btn("link", "Copy link", ICON.copy) : ""}${btn("remove", "Remove from history", ICON.stop)}</span>`;
   const li = row("li", "item done", h.thumb, h.title, [esc(h.label ?? ""), h.size && mb(h.size), when(h.at)], actions);
   const el = document.createElement("tr");
-  el.className = "saved-row";
-  el.innerHTML = `<td><div class="file-cell"></div></td><td><div class="item-badges">${itemBadges(h)}${h.warnings?.length ? `<span class="file-badge warning-badge" title="${esc(h.warnings.join("\n"))}">${h.warnings.length} warning${h.warnings.length > 1 ? "s" : ""}</span>` : ""}</div></td><td class="saved-column nums"><time title="${esc(new Date(h.at).toLocaleString("en"))}">${when(h.at)}</time></td><td>${actions}</td>`;
+  el.className = `saved-row${lost ? " lost" : ""}`;
+  el.innerHTML = `<td><div class="file-cell"></div></td><td><div class="item-badges">${lost ? `<span class="file-badge warning-badge">File missing</span>` : ""}${itemBadges(h)}${h.warnings?.length ? `<button class="file-badge warning-badge" type="button" data-act="warnings" title="Show details">${h.warnings.length} warning${h.warnings.length > 1 ? "s" : ""}</button>` : ""}</div></td><td class="saved-column nums"><time title="${esc(new Date(h.at).toLocaleString("en"))}">${when(h.at)}</time></td><td>${actions}</td>`;
   const name = li.querySelector(".name");
   name.title = [h.title, h.path].filter(Boolean).join("\n");
   el.querySelector(".file-cell").append(li.querySelector(".thumb-img"), name);
@@ -1069,13 +1284,29 @@ const histEl = (h, i) => {
   return el;
 };
 
+let kind = "";
+function kindOf(h) {
+  if (h.tool === "gallery-dl") return "image";
+  const ext = h.path?.match(/\.([a-z0-9]{2,5})$/i)?.[1].toLowerCase();
+  if (["mp4", "mkv", "webm", "mov", "ts"].includes(ext) && h.label !== "Audio") return "video";
+  if (["mp3", "m4a", "opus", "flac", "wav", "ogg", "webm"].includes(ext)) return "audio";
+  return ["jpg", "jpeg", "png", "gif", "webp"].includes(ext) ? "image" : "file";
+}
+$("#filters").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-kind]");
+  if (!b) return;
+  kind = b.dataset.kind;
+  for (const x of $("#filters").children) x.setAttribute("aria-pressed", x === b);
+  renderHistory();
+});
+
 function renderHistory() {
   $("#library-count").textContent = history.length || "";
   const q = $("#search").value.trim().toLowerCase();
   const list = $("#history");
-  const shown = history.map(histEl).filter((li, i) => !q || [history[i].title, history[i].path, history[i].url, history[i].label].some((v) => v?.toLowerCase().includes(q)));
+  const shown = history.map(histEl).filter((li, i) => !kind || kindOf(history[i]) === kind).filter((li) => !q || ((i) => [history[i].title, history[i].path, history[i].url, history[i].label].some((v) => v?.toLowerCase().includes(q)))(Number(li.dataset.i)));
   list.replaceChildren(...shown);
-  if (!shown.length) list.innerHTML = `<tr><td colspan="4" class="empty">${q ? "No matching downloads" : "Your saved downloads will appear here"}</td></tr>`;
+  if (!shown.length) list.innerHTML = `<tr><td colspan="4" class="empty">${q || kind ? "No matching downloads" : "Your saved downloads will appear here"}</td></tr>`;
   $("#clear").hidden = $("#search").hidden = !history.length;
 }
 
@@ -1089,13 +1320,20 @@ function onHistory(e) {
   const h = history[li.dataset.i];
   const act = e.type === "dblclick" || e.key === "Enter" ? "open" : e.target.closest("[data-act]")?.dataset.act;
   if (e.type === "keydown" && (e.key !== "Enter" || e.target !== li)) return;
-  if (act === "open") openFile(h.path);
+  if (act === "open") gone.has(h.path) || openFile(h.path);
+  if (act === "again") again(h);
+  if (act === "link") navigator.clipboard.writeText(h.url).catch(() => {});
+  if (act === "warnings") {
+    $("#warn-title").textContent = h.title;
+    $("#warn-list").replaceChildren(...h.warnings.map((w) => Object.assign(document.createElement("li"), { textContent: w, dir: "auto" })));
+    $("#warn").showModal();
+  }
   if (act === "reveal") reveal(h.path);
   if (act === "remove") { history.splice(li.dataset.i, 1); saveHistory(); }
 }
 for (const t of ["click", "dblclick", "keydown"]) $("#history").addEventListener(t, onHistory);
 $("#search").addEventListener("input", renderHistory);
-$("#clear").addEventListener("click", () => { history = []; saveHistory(); });
+twice($("#clear"), () => { history = []; saveHistory(); });
 
 /* Settings */
 
@@ -1202,7 +1440,7 @@ async function busy(b, label, work) {
 async function checkUpdates() {
   if (items.some((i) => i.status === "active")) { status.textContent = "Wait for downloads to finish, then update."; return; }
   status.textContent = "Checking for updates…";
-  const note = await invoke("update_ytdlp").catch(String);
+  const note = await invoke("update_ytdlp", { proxy: proxy() }).catch(String);
   await refreshYtdlp(note);
   renderTools();
 }
@@ -1252,6 +1490,8 @@ $("#aria-reset").addEventListener("click", () => { renderAriaSettings({}); $("#a
 const fastEl = $("#fast");
 fastEl.checked = store("fast") !== "0";
 fastEl.addEventListener("change", () => store("fast", fastEl.checked ? "1" : "0"));
+// links these handle get the file screen: name and Download
+const EXTRA = ["gdown", "megatools", "tdl", "monolith", "ia", "hf"];
 const TOOLS = {
   "yt-dlp": ["Finds available video/audio qualities and downloads from supported websites. Used for video pages, playlists and music.", "yt-dlp/yt-dlp", '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>', "Video / audio"],
   ffmpeg: ["Combines separate video and audio tracks, converts formats and embeds subtitles. Needed for most high-quality video downloads.", "FFmpeg/FFmpeg", '<path d="m13 3-8 10h6l-1 8 9-11h-7z"/>', "Merge / convert"],
@@ -1261,12 +1501,76 @@ const TOOLS = {
   "gallery-dl": ["Downloads images and galleries from supported art and photo sites. Optional unless you download galleries.", "mikf/gallery-dl", '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8" cy="8" r="1"/><path d="m3 17 5-5 4 4 4-7 5 8"/>', "Images"],
   streamlink: ["Records supported live broadcasts, such as Twitch and Kick. Optional unless you record live streams.", "streamlink/streamlink", '<circle cx="12" cy="12" r="2"/><path d="M7 7a7 7 0 0 0 0 10M17 7a7 7 0 0 1 0 10M4 4a11 11 0 0 0 0 16M20 4a11 11 0 0 1 0 16"/>', "Live recording"],
   "N_m3u8DL-RE": ["Downloads unencrypted HLS (.m3u8) and DASH (.mpd) streams. Optional for direct stream manifests. This app uses a pinned build.", "nilaoda/N_m3u8DL-RE", '<path d="M3 6h12M3 12h8M3 18h8m6-10v12m-4-4 4 4 4-4"/>', "HLS / DASH"],
-  uv: ["Installs gallery-dl and Streamlink with a managed Python runtime. Needed to install or update those two tools.", "astral-sh/uv", '<path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10M7 4l9 5"/>', "Python setup"],
+  gdown: ["Downloads public Google Drive files and folders. Installed on first use.", "wkentaro/gdown", '<path d="m9 4-7 12 3 5 7-12zM9 4h6l7 12h-6M5 21h14l3-5H8"/>', "Google Drive"],
+  megatools: ["Downloads public MEGA.nz files and folders. On macOS it uses Homebrew's copy (brew install megatools).", "megous/megatools", '<circle cx="12" cy="12" r="9"/><path d="M7 16V8l5 5 5-5v8"/>', "MEGA"],
+  tdl: ["Downloads media from Telegram message links. Needs a one-time sign-in. This app uses a pinned build.", "iyear/tdl", '<path d="m21 4-18 7 6 2 2 7 3-5 5 4zM9 13l12-9"/>', "Telegram"],
+  monolith: ["Saves a web page as one HTML file. Choose it under Download with. This app uses a pinned build.", "Y2Z/monolith", '<path d="M6 3h9l4 4v14H6zM14 3v5h5M9 13h7M9 17h7"/>', "Save pages"],
+  ia: ["Downloads the original files of an Internet Archive item.", "jjjake/internetarchive", '<path d="M3 9 12 4l9 5zM5 10v8m5-8v8m4-8v8m5-8v8M3 20h18"/>', "Internet Archive", "internetarchive"],
+  hf: ["Downloads models, datasets and spaces from Hugging Face.", "huggingface/huggingface_hub", '<circle cx="12" cy="12" r="9"/><path d="M8 10h.01M16 10h.01M8 14a5 5 0 0 0 8 0"/>', "Models / data", "huggingface"],
+  uv: ["Installs the Python tools (gallery-dl, Streamlink, gdown and others) with a managed Python runtime. Needed to install or update those two tools.", "astral-sh/uv", '<path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10M7 4l9 5"/>', "Python setup"],
 };
 let toolVersions = {};
+// What is being prepared: percent per tool (null = size unknown), in the order they were asked for
+const setup = { names: ["yt-dlp", "ffmpeg", "deno", "aria2c"], percent: {}, current: null };
+const setupEl = $("#setup");
+const barHtml = (p) => `<span class="tool-bar${p == null || p >= 100 ? " pulse" : ""}" role="progressbar" aria-valuemin="0" aria-valuemax="100"${p == null ? "" : ` aria-valuenow="${p}"`}><i style="width:${p ?? 100}%"></i></span>`;
+const stateText = (p) => (p == null ? "Installing…" : p >= 100 ? "Unpacking…" : `${p}%`);
+function renderSetup() {
+  const at = setup.names.indexOf(setup.current);
+  setupEl.innerHTML = `<header><b>Preparing tools</b><small>You can download as soon as this finishes.</small></header>` + setup.names.map((name, i) => {
+    const active = name === setup.current, done = !active && (i < at || name in setup.percent);
+    return `<div class="setup-row${active ? " active" : done ? " done" : ""}"><span>${esc(name)}</span>${barHtml(active ? setup.percent[name] : done ? 100 : 0).replace(" pulse", active ? " pulse" : "")}<small class="nums">${active ? stateText(setup.percent[name]) : done ? "Ready" : "Waiting"}</small></div>`;
+  }).join("");
+}
+function nudgeSetup() {
+  renderSetup();
+  setupEl.hidden = false;
+  setupEl.classList.remove("shake");
+  void setupEl.offsetWidth; // restart the animation
+  setupEl.classList.add("shake");
+}
+listen("tool-progress", ({ payload: { name, percent } }) => {
+  if (!toolsBusy) return;
+  if (name === "ffprobe") name = "ffmpeg"; // one install, one row
+  if (!setup.names.includes(name)) setup.names.splice(Math.max(0, setup.names.indexOf(setup.current)), 0, name);
+  setup.current = name;
+  setup.percent[name] = percent;
+  setupEl.hidden = false;
+  renderSetup();
+  const cell = $(`#tools-list [data-cell="${name}"]`);
+  if (cell?.firstElementChild?.matches(".tool-progress")) cell.innerHTML = progressHtml(percent);
+  else renderTools();
+});
+const progressHtml = (p) => `<span class="tool-progress">${barHtml(p)}<small class="nums">${stateText(p)}</small></span>`;
+function installTools() {
+  toolsBusy = true;
+  renderTools();
+  status.textContent = "Getting yt-dlp, ffmpeg, deno and aria2c…";
+  let failed;
+  return invoke("install_tools", { proxy: proxy() })
+    .then(() => refreshYtdlp().then(() => ytdlp.managed && checkUpdates()), (e) => { failed = String(e); return refreshYtdlp(`Couldn't download tools: ${failed}`); })
+    .finally(async () => {
+      toolsBusy = false;
+      endSetup();
+      if (failed) {
+        setupEl.innerHTML = `<header><b>Some tools couldn't be downloaded</b><button class="btn primary" type="button" data-act="retry-setup">Try again</button></header><p class="error" dir="auto">${esc(failed)}</p>`;
+        setupEl.hidden = false;
+      }
+      await refreshTools();
+      pump();
+      checkFollows();
+    });
+}
+setupEl.addEventListener("click", (e) => {
+  if (e.target.closest("[data-act=retry-setup]") && !toolsBusy) { endSetup(); setup.names = ["yt-dlp", "ffmpeg", "deno", "aria2c"]; installTools(); }
+});
+function endSetup() {
+  Object.assign(setup, { names: [], percent: {}, current: null });
+  setupEl.hidden = true;
+}
 function renderTools() {
   $("#tools-update").disabled = toolsBusy;
-  $("#tools-list").innerHTML = Object.entries(TOOLS).map(([name, [description, repo, icon, purpose]]) => `<tr><th scope="row"><div class="tool-identity"><span class="tool-icon" aria-hidden="true"><svg viewBox="0 0 24 24">${icon}</svg></span><a href="https://github.com/${repo}" class="tool-repo" title="${esc(description)} · github.com/${repo}" aria-label="${esc(name)} repository">${esc(name)}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></a></div></th><td class="nums" title="${esc(toolVersions[name] ?? "")}">${toolVersion(toolVersions[name])}</td><td><span class="tool-help" tabindex="0" aria-describedby="why-${name}">${purpose}<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10h.01"/></svg><span class="tool-tip" id="why-${name}" role="tooltip">${esc(description)}</span></span></td><td><button class="btn" type="button" data-tool="${name}" ${toolsBusy ? "disabled" : ""}>${toolVersions[name] ? "Update" : "Download"}</button>${toolVersions[name] && ["gallery-dl", "streamlink", "N_m3u8DL-RE"].includes(name) ? `<button class="link-btn danger" type="button" data-remove-tool="${name}" ${toolsBusy ? "disabled" : ""}>Remove</button>` : ""}</td></tr>`).join("");
+  $("#tools-list").innerHTML = Object.entries(TOOLS).map(([name, [description, repo, icon, purpose, label = name]]) => `<tr><th scope="row"><div class="tool-identity"><span class="tool-icon" aria-hidden="true"><svg viewBox="0 0 24 24">${icon}</svg></span><a href="https://github.com/${repo}" class="tool-repo" title="${esc(description)} · github.com/${repo}" aria-label="${esc(label)} repository">${esc(label)}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg></a></div></th><td class="nums" title="${esc(toolVersions[name] ?? "")}">${toolVersion(toolVersions[name])}</td><td><span class="tool-help" tabindex="0" aria-describedby="why-${name}">${purpose}<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10h.01"/></svg><span class="tool-tip" id="why-${name}" role="tooltip">${esc(description)}</span></span></td><td data-cell="${name}">${toolsBusy && setup.current === name ? progressHtml(setup.percent[name]) : `<button class="btn" type="button" data-tool="${name}" ${toolsBusy ? "disabled" : ""}>${toolVersions[name] ? "Update" : "Download"}</button>${toolVersions[name] && ["gallery-dl", "streamlink", "N_m3u8DL-RE", ...EXTRA].includes(name) && !(isMac && name === "megatools") ? `<button class="link-btn danger" type="button" data-remove-tool="${name}" ${toolsBusy ? "disabled" : ""}>Remove</button>` : ""}${name === "tdl" ? `<button class="link-btn" type="button" data-login ${toolsBusy ? "disabled" : ""}>Sign in</button>` : ""}`}</td></tr>`).join("");
 }
 async function refreshTools() {
   toolVersions = await invoke("tool_versions").catch(() => ({}));
@@ -1280,6 +1584,8 @@ async function prepareTools(names, remove = false) {
     return;
   }
   toolsBusy = true;
+  endSetup();
+  if (!remove) setup.names = names.slice();
   renderTools();
   const errors = [];
   try {
@@ -1292,16 +1598,23 @@ async function prepareTools(names, remove = false) {
     await refreshTools();
     siteNames = [];
     $("#tools-status").textContent = errors.length ? errors.join(" · ") : remove ? "Tool removed. You can download it again at any time." : "All requested tools are ready.";
-  } finally { toolsBusy = false; renderTools(); pump(); }
+  } finally { toolsBusy = false; endSetup(); renderTools(); pump(); }
 }
 $("#tools-list").addEventListener("click", (e) => {
   const repo = e.target.closest(".tool-repo");
   if (repo) { e.preventDefault(); opener.openUrl(repo.href).catch(() => {}); return; }
+  if (e.target.closest("[data-login]")) {
+    invoke("tdl_login", { proxy: proxy() }).then(
+      () => ($("#tools-status").textContent = "Scan the QR code in the terminal window with Telegram: Settings → Devices → Link a device."),
+      (error) => ($("#tools-status").textContent = String(error)),
+    ).then(refreshTools);
+    return;
+  }
   const name = e.target.closest("[data-tool]")?.dataset.tool;
   const removed = e.target.closest("[data-remove-tool]")?.dataset.removeTool;
   if (name || removed) prepareTools([name || removed], !!removed);
 });
-$("#tools-update").addEventListener("click", () => prepareTools(Object.keys(TOOLS).filter((n) => n !== "ffprobe")));
+$("#tools-update").addEventListener("click", () => prepareTools(Object.keys(TOOLS).filter((n) => n !== "ffprobe" && !(isMac && n === "megatools"))));
 
 function showProxy() {
   $("#proxy-fields").hidden = $("#proxy-test").hidden = !pf("type").value;
@@ -1393,15 +1706,127 @@ window.__TAURI__.app.getVersion().then((v) => ($("#about").textContent = `Person
 
 dir ??= await window.__TAURI__.path.downloadDir();
 showDir();
+// settings
+const bind = (id, key, fallback, apply = () => {}) => {
+  const el = $(id), box = el.type === "checkbox";
+  const saved = store(key) ?? fallback;
+  box ? (el.checked = saved === "1") : (el.value = saved);
+  el.addEventListener("change", () => { const v = box ? (el.checked ? "1" : "0") : el.value; store(key, v); apply(v); });
+  apply(saved);
+};
+bind("#parallel", "parallel", "1", () => pump());
+bind("#naming", "naming", "");
+bind("#theme", "theme", "", (v) => window.__TAURI__.app.setTheme?.(v || null)?.catch(() => {}));
+bind("#suggest-on", "suggest", "1", (v) => v === "0" && ($("#suggest").hidden = true));
+invoke("autostart", {}).then((on) => ($("#login-on").checked = on), () => {});
+$("#login-on").addEventListener("change", (e) => invoke("autostart", { on: e.target.checked }).then((on) => (e.target.checked = on), () => (e.target.checked = !e.target.checked)));
+bind("#tray-on", "tray", "1", (v) => invoke("keep_running", { on: v === "1" }).catch(() => {}));
+
+// a scheduled queue waits for its time; the app has to be running then
+$("#start-at").value = startAt > Date.now() ? new Date(startAt).toTimeString().slice(0, 5) : "";
+$("#start-at").addEventListener("change", (e) => {
+  startAt = 0;
+  if (e.target.value) {
+    const [h, m] = e.target.value.split(":").map(Number);
+    startAt = new Date().setHours(h, m, 0, 0);
+    if (startAt <= Date.now()) startAt += 864e5;
+  }
+  store("startAt", String(startAt));
+  pump();
+  renderQueue();
+});
+setInterval(() => {
+  if (!startAt || startAt > Date.now()) return;
+  startAt = 0;
+  store("startAt", "0");
+  $("#start-at").value = "";
+  pump();
+  renderQueue();
+}, 10e3);
+
+// offer the link on the clipboard once
+let offered = "";
+async function suggest() {
+  if (!$("#suggest-on").checked) return;
+  const text = (await window.__TAURI__.clipboardManager?.readText().catch(() => ""))?.trim() ?? "";
+  if (text === offered || linksIn(text)[0] !== text || history.some((h) => h.url === text)) return;
+  offered = text;
+  $("#suggest-url").textContent = text;
+  $("#suggest").hidden = false;
+}
+addEventListener("focus", suggest);
+$("#suggest-close").addEventListener("click", () => ($("#suggest").hidden = true));
+$("#suggest-fetch").addEventListener("click", () => { $("#suggest").hidden = true; take(offered); });
+
+// followed channels and playlists, checked at launch and hourly
+const follows = load("follows") ?? [];
+const followEl = $("#following");
+const saveFollows = () => { store("follows", JSON.stringify(follows)); renderFollows(); };
+function renderFollows() {
+  followEl.hidden = !follows.length;
+  followEl.innerHTML = `<header><b>Following</b><button class="link-btn" type="button" data-follow="check">Check now</button></header>` + follows.map((f, i) => `<div class="follow-row" data-i="${i}"><span class="grow" dir="auto">${esc(f.title)}<small>${esc(f.error ?? (f.fresh?.length ? `${f.fresh.length} new` : "Up to date"))}</small></span><label class="toggle"><input type="checkbox" data-follow="auto" ${f.auto ? "checked" : ""} /><span>Auto</span></label>${f.fresh?.length ? `<button class="btn primary" type="button" data-follow="get">Download new</button>` : ""}<button class="link-btn danger" type="button" data-follow="drop">Unfollow</button></div>`).join("");
+}
+function getFresh(f) {
+  const preset = presetItem($("#preset").value);
+  const folder = `${dir}${dir.endsWith(SEP) ? "" : SEP}${safeName(f.title)}`;
+  enqueue(...f.fresh.map((e) => ({ ...preset, url: e.url, title: e.title ?? e.url, dir: folder })));
+  f.seen.push(...f.fresh.map((e) => e.id));
+  f.fresh = [];
+  saveFollows();
+}
+let checking = false;
+async function checkFollows() {
+  if (checking || toolsBusy) return;
+  checking = true;
+  for (const f of [...follows]) {
+    try {
+      const { entries } = await invoke("list_entries", { url: f.url, proxy: proxy() });
+      const known = new Set((f.fresh ?? []).map((e) => e.id));
+      f.fresh = entries.filter((e) => !f.seen.includes(e.id));
+      const news = f.fresh.filter((e) => !known.has(e.id)).length;
+      if (news) notify(f.auto ? "Downloading new videos" : "New videos", `${f.title}: ${news} new`);
+      f.error = undefined;
+      if (f.fresh.length && f.auto && follows.includes(f)) getFresh(f);
+    } catch (e) { f.error = String(e).split("\n")[0]; }
+    saveFollows();
+  }
+  checking = false;
+}
+async function follow(button, url) {
+  if (follows.some((f) => f.url === url)) return (button.textContent = "Following");
+  await busy(button, "Following…", async () => {
+    try {
+      const { title, entries } = await invoke("list_entries", { url, proxy: proxy() });
+      follows.push({ url, title: title ?? url, seen: entries.map((e) => e.id), auto: false });
+      saveFollows();
+    } catch (e) { errorEl.innerHTML = errHtml(e); errorEl.hidden = false; }
+  });
+}
+followEl.addEventListener("click", (e) => {
+  const act = e.target.closest("[data-follow]")?.dataset.follow;
+  if (!act) return;
+  if (act === "check") return checkFollows();
+  const f = follows[e.target.closest("[data-i]").dataset.i];
+  if (act === "get") return getFresh(f);
+  if (act === "auto") f.auto = e.target.checked;
+  if (act === "drop") follows.splice(follows.indexOf(f), 1);
+  saveFollows();
+});
+renderFollows();
+setInterval(checkFollows, 36e5);
+
+restoreQueue();
 renderHistory();
+checkFiles();
 renderQueue();
 // first launch downloads yt-dlp, ffmpeg, deno and aria2c; later launches return at once
-renderTools();
-status.textContent = "Getting yt-dlp, ffmpeg, deno and aria2c…";
-invoke("install_tools").then(() => refreshYtdlp().then(() => ytdlp.managed && checkUpdates()), (e) => refreshYtdlp(`Couldn't download tools: ${e}`)).finally(async () => { toolsBusy = false; await refreshTools(); });
+installTools();
 checkApp(true);
 // a window left open for days still picks up updates; yt-dlp can't replace itself while a download runs it
 setInterval(() => {
   checkApp(true);
-  if (!toolsBusy && ytdlp.managed && !items.some((i) => i.status === "active")) checkUpdates();
+  if (toolsBusy || !ytdlp.managed || items.some((i) => i.status === "active")) return;
+  // new downloads wait while yt-dlp is being replaced
+  toolsBusy = true;
+  checkUpdates().finally(() => { toolsBusy = false; endSetup(); renderTools(); pump(); });
 }, 864e5);

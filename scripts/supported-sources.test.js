@@ -14,7 +14,7 @@ test("merges site capabilities across tools and extractor variants", () => {
 
 test("keeps galleries, live sites and file inputs available without yt-dlp's catalog", () => {
   const sources = supportedSources([]);
-  for (const name of ["Pixiv", "Twitch", "Magnets & torrent files", "Direct file URLs", "HLS / DASH streams"]) {
+  for (const name of ["Pixiv", "Twitch", "Magnets & torrent files", "Direct file URLs", "HLS / DASH streams", "Google Drive", "MEGA", "Telegram", "Internet Archive", "Hugging Face", "Web pages"]) {
     assert(sources.some((source) => source.name === name));
   }
 });
