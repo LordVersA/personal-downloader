@@ -17,18 +17,21 @@
       </nav>
     </header>
 
+    <div class="update-banner" id="update-banner" role="status" hidden><span id="update-text"></span><button class="btn primary" type="button" id="update-now">Update now</button></div>
+
     <main class="page" id="download" role="tabpanel">
-      <header class="download-intro"><span class="eyebrow">PERSONAL DOWNLOADER</span><h1>What would you like to download?</h1><p>Paste a link, or type a name to search YouTube and SoundCloud.</p></header>
+      <header class="download-intro"><span class="eyebrow">PERSONAL DOWNLOADER</span><h1>What would you like to download?</h1><p>Paste a link, or type a name to search.</p></header>
       <form class="intake card" id="intake" autocomplete="off">
         <label class="sr" for="link">Link</label>
         <input id="link" name="link" dir="auto" placeholder="Paste a link or search by name" autofocus spellcheck="false" />
+        <span class="clip-badge" id="suggest" hidden><button type="button" id="suggest-fetch">Copied link <small id="suggest-url" dir="auto"></small></button><button type="button" id="suggest-close" aria-label="Dismiss the copied link">×</button></span>
         <button class="btn" type="button" id="fetch-cancel" hidden>Cancel</button>
         <button class="key" type="submit" id="fetch">Find download</button>
       </form>
-      <div class="download-support" aria-label="Supported downloads"><span>Video &amp; audio</span><span>Playlists</span><span>Direct files</span><span>Magnets &amp; torrents</span><span>Galleries</span><span>Live &amp; streams</span><span>Google Drive</span><span>MEGA</span><span>Telegram</span><span>Internet Archive</span><span>Hugging Face</span><span>Web pages</span></div>
+      <p class="loading" id="loading" role="status" hidden></p>
+      <div class="download-support"><button class="btn" type="button" id="sources-btn" aria-haspopup="dialog">Supported sources ▾</button></div>
       <div class="download-options"><div class="engine-picker"><label for="use">Download with</label><span class="engine-select"><select id="use" aria-describedby="engine-note"><option value="">Automatic</option><option value="yt-dlp">yt-dlp</option><option value="aria2c">aria2c</option><option value="gallery-dl">gallery-dl</option><option value="streamlink">Streamlink</option><option value="N_m3u8DL-RE">N_m3u8DL-RE</option><option value="gdown">gdown (Google Drive)</option><option value="megatools">megatools (MEGA)</option><option value="tdl">tdl (Telegram)</option><option value="monolith">monolith (save page)</option><option value="ia">internetarchive</option><option value="hf">Hugging Face</option></select></span></div><div class="engine-picker"><label for="preset">Quality</label><span class="engine-select"><select id="preset"><option value="">Ask every time</option><option value="best">Best video</option><option value="1080">1080p video</option><option value="720">720p video</option><option value="mp3">Music MP3</option><option value="audio">Original audio</option></select></span></div><button class="btn torrent-open" type="button" id="open-torrent"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h7l2 2h9v11H3zM3 7V4h7l2 3"/></svg>Open .torrent file</button></div>
       <p class="engine-note" id="engine-note">Chooses the right tool for your link.</p>
-      <section class="probe-log" id="probe-log" aria-label="Download activity" hidden><header class="probe-log-head"><span>Activity <small class="nums" id="log-count"></small></span><button class="link-btn" type="button" id="log-toggle" aria-expanded="false" aria-controls="log-full">Show all</button></header><div class="probe-preview" id="log-preview" aria-hidden="true"><div id="log-lines"></div></div><pre class="probe-full nums" id="log-full" aria-label="Full activity log" tabindex="0" hidden></pre><span class="sr" id="log-latest" role="status" aria-live="polite"></span></section>
       <p class="error" id="error" dir="auto" role="alert" hidden></p>
       <div class="error-actions" id="error-actions" hidden><button class="btn" type="button" id="error-retry">Try again</button><button class="btn" type="button" id="error-copy">Copy error</button></div>
 
@@ -38,9 +41,8 @@
 
       <form class="pick card" id="pick" hidden></form>
 
-      <div class="suggest card" id="suggest" hidden><span class="grow">Copied link <small id="suggest-url" dir="auto"></small></span><button class="btn primary" type="button" id="suggest-fetch">Fetch</button><button class="btn" type="button" id="suggest-close">Dismiss</button></div>
-
       <section class="following card" id="following" aria-label="Following" hidden></section>
+      <section class="probe-log" id="probe-log" aria-label="Download activity" hidden><header class="probe-log-head"><span>Activity <small class="nums" id="log-count"></small></span><button class="link-btn" type="button" id="log-toggle" aria-expanded="false" aria-controls="log-full">Show all</button></header><div class="probe-preview" id="log-preview" aria-hidden="true"><div id="log-lines"></div></div><pre class="probe-full nums" id="log-full" aria-label="Full activity log" tabindex="0" hidden></pre><span class="sr" id="log-latest" role="status" aria-live="polite"></span></section>
 
     </main>
 
@@ -81,7 +83,7 @@
         <div class="setting"><label class="toggle"><input type="checkbox" id="suggest-on" /><span>Suggest copied links<small>Offers to fetch a link when you return to the app.</small></span></label></div>
         <div class="setting"><label class="toggle"><input type="checkbox" id="login-on" /><span>Open at login<small>Starts in the menu bar or notification area, so schedules and followed channels keep working.</small></span></label></div>
         <div class="setting"><label class="toggle"><input type="checkbox" id="tray-on" /><span>Keep running when the window is closed<small>Stays in the menu bar (macOS) or notification area (Windows). Quit from its icon.</small></span></label></div>
-        </div></section><section data-settings="connection" aria-label="Connection settings" hidden><div class="group card"><div class="setting"><span>Proxy<small>Downloads and media previews</small><small id="proxy-status"></small></span>
+        </div></section><section data-settings="connection" aria-label="Connection settings" hidden><div class="group card"><div class="setting"><span>Proxy <b class="socks-badge" id="socks-badge" title="Torrents, direct files, books and GitHub downloads use aria2c. Switch to HTTP or turn the proxy off for those." hidden>SOCKS doesn't work with aria2c</b><small>Downloads and media previews</small><small id="proxy-status"></small></span>
           <button class="btn" type="button" id="proxy-test" hidden>Test</button>
           <select id="proxy-type" aria-label="Proxy type"><option value="">None</option><option value="http">HTTP</option><option value="socks5">SOCKS5</option></select>
         </div>
@@ -130,13 +132,31 @@
       <nav class="sites-filters" id="sites-filters" aria-label="Filter supported sources"></nav>
       <div class="sites-results"><span id="sites-count" class="nums" role="status"></span><span id="sites-status" aria-live="polite"></span></div>
       <ul class="sites-list" id="sites-list" aria-label="Supported sources"></ul>
-      <footer class="sites-footer"><p>Availability depends on the site, tool version and your sign-in. Other live sites may need manual tool selection.</p><div><button class="link-btn" type="button" data-docs="https://github.com/mikf/gallery-dl/blob/master/docs/supportedsites.md">All gallery sites ↗</button><button class="link-btn" type="button" data-docs="https://streamlink.github.io/plugins.html">All live sites ↗</button></div></footer>
+      <div id="sites-progress" hidden></div>
+      <footer class="sites-footer"><p>Availability depends on the site, tool version and your sign-in. Other live sites may need manual tool selection.<small id="sites-updated"></small></p><button class="btn primary" type="button" id="sites-update">↻ Update lists</button></footer>
     </dialog>
     <dialog class="card ask warn-dialog" id="warn" aria-labelledby="warn-head">
       <h2 id="warn-head">Saved with warnings</h2>
       <p class="ask-note" id="warn-title" dir="auto"></p>
       <ul id="warn-list"></ul>
       <form class="ask-row" method="dialog"><span class="grow"></span><button class="btn primary">Close</button></form>
+    </dialog>
+    <dialog class="card ask" id="rc" aria-labelledby="rc-head">
+      <h2 id="rc-head">Cloud accounts</h2>
+      <p class="ask-note">Add your own storage, then browse it, or type <code>name:folder</code> in the download box.</p>
+      <ul id="rc-list"></ul>
+      <form id="rc-form" autocomplete="off">
+        <select name="kind" aria-label="Account type"></select>
+        <input name="account" placeholder="Name, e.g. work" aria-label="Account name" required spellcheck="false" />
+        <input name="url" data-for="webdav" placeholder="Server address (https://…)" aria-label="Server address" spellcheck="false" />
+        <input name="host" data-for="ftp sftp" placeholder="Host" aria-label="Host" spellcheck="false" />
+        <input name="port" data-for="ftp sftp" placeholder="Port (optional)" aria-label="Port" inputmode="numeric" />
+        <input name="user" data-for="ftp sftp webdav" placeholder="User name" aria-label="User name" spellcheck="false" />
+        <input name="pass" data-for="ftp sftp webdav" type="password" placeholder="Password" aria-label="Password" />
+        <button class="btn primary">Add account</button>
+      </form>
+      <p class="ask-note" id="rc-status" aria-live="polite" dir="auto"></p>
+      <form class="ask-row" method="dialog"><span class="grow"></span><button class="btn">Close</button></form>
     </dialog>
     <dialog class="card ask" id="tg-login" aria-labelledby="tg-head">
       <h2 id="tg-head">Sign in to Telegram</h2>

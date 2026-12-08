@@ -286,8 +286,8 @@ fn fetch_nm3u8(dir: &Path) -> Result<(), String> {
 }
 
 // More sources, each with its own tool. monolith, tdl and megatools are pinned release builds; the rest come through uv
-const EXTRA: &[&str] = &["gdown", "megatools", "tdl", "monolith", "ia", "hf"];
-const BINARIES: &[&str] = &["monolith", "tdl", "megatools", NM3U8];
+const EXTRA: &[&str] = &["gdown", "megatools", "tdl", "monolith", "ia", "hf", "rclone"];
+const BINARIES: &[&str] = &["monolith", "tdl", "megatools", "rclone", NM3U8];
 
 // The PyPI package behind a command
 fn package(name: &str) -> &str {
@@ -386,11 +386,29 @@ fn system_megatools() -> Option<PathBuf> {
     ["/opt/homebrew/bin/megatools", "/usr/local/bin/megatools"].iter().map(PathBuf::from).find(|p| p.exists())
 }
 
+fn fetch_rclone(dir: &Path) -> Result<(), String> {
+    let arm = cfg!(target_arch = "aarch64");
+    let (target, sha) = if cfg!(windows) {
+        ("windows-amd64", "8b4fd2737ade4e70c057ef4a49deb7cffe94b0fb9d7587c189d149823f21a1dc")
+    } else if cfg!(target_os = "macos") && arm {
+        ("osx-arm64", "e72dc90b70f4947a7b72b61bde4a4fbba5777b2874fb448951ffdde67ebd0ab7")
+    } else if cfg!(target_os = "macos") {
+        ("osx-amd64", "4f5835733d52b818340f97b1fc0348a70461534d123363a183ca2b660219595a")
+    } else if arm {
+        ("linux-arm64", "ee169016675e23a69d77240565133ff7dbc9b33d16fa8f7053d4af39f1eaeb78")
+    } else {
+        ("linux-amd64", "b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7")
+    };
+    let zip = pinned("rclone", &format!("https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-{target}.zip"), sha)?;
+    unzip(dir, zip, &[exe("rclone")])
+}
+
 fn fetch_binary(name: &str, dir: &Path) -> Result<(), String> {
     match name {
         "monolith" => fetch_monolith(dir),
         "tdl" => fetch_tdl(dir),
         "megatools" => fetch_megatools(dir),
+        "rclone" => fetch_rclone(dir),
         _ => fetch_nm3u8(dir),
     }
 }
@@ -446,6 +464,19 @@ fn extra_command(app: &AppHandle, name: &str, url: &str, into: &Path, proxy: &st
     cmd.current_dir(into).env("PYTHONUNBUFFERED", "1").env("PYTHONIOENCODING", "utf-8");
     if !proxy.is_empty() {
         cmd.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy).env("ALL_PROXY", proxy);
+    }
+    if name == "rclone" {
+        let (remote, path) = remote_path(url)?;
+        // a folder (marked with a trailing slash) keeps its own name; rclone would otherwise spill its contents
+        let to = if path.is_empty() || path.ends_with('/') {
+            let folder = safe_name(path.trim_end_matches('/').rsplit('/').next().unwrap_or_default());
+            into.join(if folder.is_empty() { remote.to_string() } else { folder })
+        } else {
+            into.to_path_buf()
+        };
+        rclone_proxy(&mut cmd, proxy);
+        cmd.arg("--config").arg(rclone_config(app)?).args(["copy", "--", url]).arg(to);
+        return Ok(cmd);
     }
     let parsed = tauri::Url::parse(url).map_err(|_| "That isn't a valid link.")?;
     let segs: Vec<&str> = parsed.path_segments().map(|s| s.filter(|s| !s.is_empty()).collect()).unwrap_or_default();
@@ -533,7 +564,9 @@ fn deliver(from: &Path, dir: &Path) -> Result<PathBuf, String> {
         if name.starts_with('.') {
             continue;
         }
-        let _ = std::fs::remove_dir_all(entry.path().join(".cache"));
+        if std::fs::remove_dir_all(entry.path().join(".cache/huggingface")).is_ok() {
+            let _ = std::fs::remove_dir(entry.path().join(".cache"));
+        }
         let to = dir.join(free_name(dir, &name));
         std::fs::rename(entry.path(), &to).map_err(|e| format!("Couldn't save {name}: {e}"))?;
         saved.push(to);
@@ -560,17 +593,7 @@ fn extra_download(app: &AppHandle, id: u32, name: &str, url: &str, dir: &str, pr
             let Some(io) = manifest_start(&app, id, cmd)? else { return Ok(None) };
             let done = std::sync::atomic::AtomicBool::new(false);
             let result = std::thread::scope(|s| {
-                s.spawn(|| {
-                    let mut before = folder_size(&work);
-                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_secs(1));
-                        let now = folder_size(&work);
-                        let p =
-                            json!({"status": "downloading", "unsized": true, "downloaded_bytes": now, "speed": now.saturating_sub(before)});
-                        let _ = app.emit("dl", json!({"id": id, "kind": "progress", "p": p}));
-                        before = now;
-                    }
-                });
+                s.spawn(|| report_size(&app, id, &work, &done));
                 let result = watch(&app, id, io, |_| None);
                 done.store(true, std::sync::atomic::Ordering::Relaxed);
                 result
@@ -581,9 +604,7 @@ fn extra_download(app: &AppHandle, id: u32, name: &str, url: &str, dir: &str, pr
                     let _ = std::fs::remove_dir_all(&work);
                     Some(Ok((path.to_string_lossy().into_owned(), warnings)))
                 }
-                Some(Err(e)) if name == "tdl" && e.to_lowercase().contains("auth") => {
-                    Some(Err(format!("You need to sign in to your Telegram account first: Settings → Tools → tdl → Sign in.\n{e}")))
-                }
+                Some(Err(e)) if name == "tdl" => Some(Err(telegram_error(e))),
                 other => other,
             })
         };
@@ -597,6 +618,8 @@ fn extra_download(app: &AppHandle, id: u32, name: &str, url: &str, dir: &str, pr
 // `tdl login` needs a real terminal, so it runs in a hidden one: the QR code and the 2FA prompt show up in the app
 type Login = (Box<dyn std::io::Write + Send>, Box<dyn portable_pty::ChildKiller + Send + Sync>);
 static LOGIN: Mutex<Option<Login>> = Mutex::new(None);
+// which sign-in is current, so one that was replaced stays quiet
+static LOGIN_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn plain(text: &str) -> String {
     let mut out = String::new();
@@ -646,7 +669,9 @@ async fn tdl_login(app: AppHandle, proxy: String) -> Result<(), String> {
     let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+    let attempt = LOGIN_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     *LOGIN.lock().unwrap() = Some((pair.master.take_writer().map_err(|e| e.to_string())?, child.clone_killer()));
+    let current = move || LOGIN_ID.load(std::sync::atomic::Ordering::SeqCst) == attempt;
     let account = app.path().app_data_dir().map_err(|e| e.to_string())?.join("tdl/account.txt");
     std::thread::spawn(move || {
         let _master = pair.master; // the terminal closes when this is dropped
@@ -661,18 +686,18 @@ async fn tdl_login(app: AppHandle, proxy: String) -> Result<(), String> {
             }
             let text = plain(&String::from_utf8_lossy(&all));
             let qr = qr_block(&text);
-            if qr.is_some() && qr != shown {
+            if current() && qr.is_some() && qr != shown {
                 shown = qr;
                 let _ = app.emit("tdl-login", json!({"qr": shown}));
             }
-            if !asked && text.contains("2FA Password") {
+            if current() && !asked && text.contains("2FA Password") {
                 asked = true;
                 let _ = app.emit("tdl-login", json!({"password": true}));
             }
         }
         let _ = child.wait();
         // cancelled logins have nothing to report
-        if LOGIN.lock().unwrap().take().is_none() {
+        if !current() || LOGIN.lock().unwrap().take().is_none() {
             return;
         }
         let text = plain(&String::from_utf8_lossy(&all));
@@ -735,6 +760,352 @@ async fn tdl_logout(app: AppHandle) -> Result<(), String> {
     let _guard = claim("tdl")?;
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("tdl");
     std::fs::remove_dir_all(dir).map_err(|e| e.to_string())
+}
+
+// "name" for a public channel, the number for a private one (t.me/c/123); None for anything else, such as a message link
+fn telegram_chat(link: &str) -> Option<String> {
+    let rest = link.trim().trim_start_matches("https://").trim_start_matches("http://");
+    let rest = rest.strip_prefix("t.me/").or_else(|| rest.strip_prefix("telegram.me/"))?;
+    let rest = rest.split(['?', '#']).next()?.trim_end_matches('/');
+    let rest = rest.strip_prefix("s/").unwrap_or(rest);
+    if let Some(id) = rest.strip_prefix("c/") {
+        return (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string());
+    }
+    let name = rest.len() >= 4
+        && rest.starts_with(|c: char| c.is_ascii_alphabetic())
+        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    (name && rest != "joinchat").then(|| rest.to_string())
+}
+
+fn og(page: &str, property: &str) -> Option<String> {
+    let value = page.split_once(&format!("property=\"og:{property}\" content=\""))?.1.split('"').next()?;
+    let value = value
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#33;", "!")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    (!value.is_empty()).then_some(value)
+}
+
+// Title and picture of a channel, from its public page
+#[tauri::command]
+async fn telegram_channel(url: String, proxy: String) -> Result<Value, String> {
+    let chat = telegram_chat(&url).ok_or("This isn't a Telegram channel link.")?;
+    if chat.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(json!({"title": format!("Private channel {chat}"), "image": null}));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        use_proxy(&proxy);
+        let mut page = agent()?.get(format!("https://t.me/{chat}")).call().map_err(|e| e.to_string())?;
+        let page = page.body_mut().read_to_string().map_err(|e| e.to_string())?;
+        // an unknown name still gets a page, titled "Telegram: Contact @name"
+        let title = og(&page, "title").filter(|t| !t.starts_with("Telegram: Contact")).unwrap_or_else(|| format!("@{chat}"));
+        Ok(json!({"title": title, "image": og(&page, "image").filter(|i| i.starts_with("https://"))}))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// Unix seconds as "2026-12-08 21:05"
+fn date_time(secs: i64) -> String {
+    let (days, rest) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    // civil date from a day count (Howard Hinnant's algorithm)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}", rest / 3600, rest % 3600 / 60)
+}
+
+// tdl's export as readable text, oldest first, and how many messages carry media
+fn chat_text(export: &Value, offset_minutes: i64) -> (String, usize) {
+    let mut messages: Vec<&Value> = export["messages"].as_array().into_iter().flatten().collect();
+    messages.sort_by_key(|m| m["id"].as_i64());
+    let (mut out, mut media) = (String::new(), 0);
+    for m in messages {
+        let (text, file) = (m["text"].as_str().unwrap_or(""), m["file"].as_str().unwrap_or(""));
+        if text.is_empty() && file.is_empty() {
+            continue;
+        }
+        let when = date_time(m["date"].as_i64().unwrap_or(0) + offset_minutes * 60);
+        out += &format!("[{when}] #{}\n", m["id"]);
+        if !file.is_empty() {
+            media += 1;
+            out += &format!("(media: {file})\n");
+        }
+        if !text.is_empty() {
+            out += &format!("{text}\n");
+        }
+        out.push('\n');
+    }
+    if out.is_empty() {
+        out = "No messages in this period.\n".into();
+    }
+    (out, media)
+}
+
+// A channel's messages as chat.txt, and optionally its media, in a folder of their own.
+// `range` is "days:media:utc-offset-minutes"; days 0 means everything.
+fn telegram_export(app: &AppHandle, id: u32, url: &str, dir: &str, proxy: &str, range: &str, name: &str) -> Result<(), String> {
+    use sha2::Digest;
+    let chat = telegram_chat(url).ok_or("This isn't a Telegram channel link.")?;
+    let mut parts = range.split(':').map(|p| p.parse::<i64>().ok());
+    let (Some(Some(days)), Some(Some(media)), Some(Some(offset))) = (parts.next(), parts.next(), parts.next()) else {
+        return Err("Invalid export options".into());
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs() as i64;
+    let from = if days > 0 { now - days.min(36500) * 86400 } else { 0 };
+    let tdl = ensure_tool(app, "tdl", proxy)?;
+    let storage = tdl_storage(app)?;
+    let folder = safe_name(&format!("{name} {}", &date_time(now + offset * 60)[..10]));
+    let key = format!("{:x}", sha2::Sha256::digest(format!("{url} {days} {media}").as_bytes()));
+    app.state::<Jobs>().1.lock().unwrap().insert(id);
+    let (app, dir, proxy) = (app.clone(), PathBuf::from(dir), proxy.to_string());
+    std::thread::spawn(move || {
+        let work = dir.join(format!(".pd-{}", &key[..12]));
+        let command = || {
+            let mut cmd = tool(&app, tdl.clone());
+            cmd.arg("--storage").arg(&storage);
+            if !proxy.is_empty() {
+                cmd.args(["--proxy", &proxy]);
+            }
+            cmd
+        };
+        let run = || -> Result<Outcome, String> {
+            let started =
+                std::fs::read_dir(&work).into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.is_dir() && !p.ends_with(".cache"));
+            let out = started.unwrap_or_else(|| work.join(&folder));
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            let json_file = work.join("export.json");
+            let mut export = command();
+            export
+                .args(["chat", "export", "-c", &chat, "-T", "time", "-i", &format!("{from},{}", now + 60), "--all", "--with-content", "-o"])
+                .arg(&json_file);
+            let step = |cmd: Command| -> Result<Outcome, String> {
+                let Some(io) = manifest_start(&app, id, cmd)? else { return Ok(None) };
+                let done = std::sync::atomic::AtomicBool::new(false);
+                Ok(std::thread::scope(|s| {
+                    s.spawn(|| report_size(&app, id, &work, &done));
+                    let result = watch(&app, id, io, |_| None);
+                    done.store(true, std::sync::atomic::Ordering::Relaxed);
+                    result
+                }))
+            };
+            match step(export)? {
+                Some(Ok(_)) => {}
+                other => return Ok(other.map(|r| r.map_err(telegram_error))),
+            }
+            let export: Value =
+                serde_json::from_slice(&std::fs::read(&json_file).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let (text, files) = chat_text(&export, offset);
+            std::fs::write(out.join("chat.txt"), text).map_err(|e| e.to_string())?;
+            let mut warnings = Vec::new();
+            if media == 1 && files > 0 {
+                let mut download = command();
+                download
+                    .args(["dl", "--continue", "--skip-same", "--template", "{{ .MessageID }}_{{ filenamify .FileName }}", "-f"])
+                    .arg(&json_file)
+                    .arg("-d")
+                    .arg(&out);
+                match step(download)? {
+                    Some(Ok((_, w))) => warnings = w,
+                    other => return Ok(other.map(|r| r.map_err(telegram_error))),
+                }
+            }
+            let _ = std::fs::remove_file(&json_file);
+            let path = deliver(&work, &dir)?;
+            let _ = std::fs::remove_dir_all(&work);
+            Ok(Some(Ok((path.to_string_lossy().into_owned(), warnings))))
+        };
+        let result = run().unwrap_or_else(|e| Some(Err(e)));
+        let active = app.state::<Jobs>().1.lock().unwrap().remove(&id);
+        finish(&app, id, if active { result } else { None });
+    });
+    Ok(())
+}
+
+fn telegram_error(e: String) -> String {
+    let low = e.to_lowercase();
+    if ["not authorized", "auth_key_unregistered", "session_revoked"].iter().any(|m| low.contains(m)) {
+        format!("You need to sign in to your Telegram account first: Settings → Tools → tdl → Sign in.\n{e}")
+    } else {
+        e
+    }
+}
+
+// tools that report no progress: show how much has arrived and how fast
+fn report_size(app: &AppHandle, id: u32, work: &Path, done: &std::sync::atomic::AtomicBool) {
+    let mut before = folder_size(work);
+    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = folder_size(work);
+        let p = json!({"status": "downloading", "unsized": true, "downloaded_bytes": now, "speed": now.saturating_sub(before)});
+        let _ = app.emit("dl", json!({"id": id, "kind": "progress", "p": p}));
+        before = now;
+    }
+}
+
+// rclone: the user's own cloud accounts, kept in a config file of the app's
+fn rclone_config(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("rclone/rclone.conf"))
+}
+
+// account names we create and accept: never read as an option or as rclone's on-the-fly ":backend:" syntax
+fn remote_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.len() <= 40
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+fn remote_path(url: &str) -> Result<(&str, &str), String> {
+    url.split_once(':').filter(|(name, _)| remote_name(name)).ok_or_else(|| "That isn't a cloud storage path (account:folder).".into())
+}
+
+fn rclone(app: &AppHandle, proxy: &str) -> Result<Command, String> {
+    let mut cmd = tool(app, ensure_tool(app, "rclone", proxy)?);
+    cmd.arg("--config").arg(rclone_config(app)?);
+    if !proxy.is_empty() {
+        cmd.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy).env("ALL_PROXY", proxy);
+        rclone_proxy(&mut cmd, proxy);
+    }
+    Ok(cmd)
+}
+
+fn rclone_output(mut cmd: Command) -> Result<Vec<u8>, String> {
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() { Ok(out.stdout) } else { Err(last_error(&String::from_utf8_lossy(&out.stderr))) }
+}
+
+// names and types only: the config also holds tokens and passwords
+#[tauri::command]
+async fn rclone_remotes(app: AppHandle) -> Result<Vec<Value>, String> {
+    if !bin_dir(&app).join(exe("rclone")).exists() || !rclone_config(&app)?.exists() {
+        return Ok(Vec::new());
+    }
+    let mut cmd = rclone(&app, "")?;
+    cmd.args(["config", "dump"]);
+    let all: Value = serde_json::from_slice(&rclone_output(cmd)?).map_err(|e| e.to_string())?;
+    Ok(all.as_object().into_iter().flatten().map(|(name, v)| json!({"name": name, "type": v["type"]})).collect())
+}
+
+// the account being added: Dropbox and the like wait for the browser, so it can be cancelled
+static ADDING: Mutex<Option<Child>> = Mutex::new(None);
+
+#[tauri::command]
+async fn rclone_add(app: AppHandle, name: String, kind: String, fields: HashMap<String, String>, proxy: String) -> Result<(), String> {
+    if !remote_name(&name) {
+        return Err("Use a short name with letters, digits, - or _, starting with a letter.".into());
+    }
+    let allowed: &[&str] = match kind.as_str() {
+        "dropbox" | "drive" | "onedrive" => &[],
+        "ftp" | "sftp" => &["host", "user", "pass", "port"],
+        "webdav" => &["url", "user", "pass"],
+        _ => return Err("Unknown account type".into()),
+    };
+    if rclone_remotes(app.clone()).await?.iter().any(|r| r["name"] == name.as_str()) {
+        return Err("An account with this name already exists.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(rclone_config(&app)?.parent().ok_or("No data folder")?).map_err(|e| e.to_string())?;
+        let mut cmd = rclone(&app, &proxy)?;
+        cmd.args(["config", "create", &name, &kind]);
+        cmd.args(allowed.iter().filter_map(|k| fields.get(*k).filter(|v| !v.is_empty()).map(|v| format!("{k}={v}"))));
+        cmd.args(["--obscure", "--no-output"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        rclone_add_cancel();
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        let mut stderr = child.stderr.take().ok_or("No output")?;
+        let pid = child.id();
+        *ADDING.lock().unwrap() = Some(child);
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        let mine = ADDING.lock().unwrap().take_if(|c| c.id() == pid);
+        let ok = mine.is_some_and(|mut c| c.wait().is_ok_and(|s| s.success()));
+        if ok {
+            return Ok(());
+        }
+        // don't leave a half-made account behind
+        let mut cleanup = rclone(&app, "")?;
+        cleanup.args(["config", "delete", &name]);
+        let _ = rclone_output(cleanup);
+        Err(last_error(&text))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn rclone_add_cancel() {
+    if let Some(mut child) = ADDING.lock().unwrap().take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[tauri::command]
+async fn rclone_remove(app: AppHandle, name: String) -> Result<(), String> {
+    if !remote_name(&name) {
+        return Err("Unknown account".into());
+    }
+    let mut cmd = rclone(&app, "")?;
+    cmd.args(["config", "delete", &name]);
+    rclone_output(cmd).map(drop)
+}
+
+// rclone's listing as result rows; folders end with "/" so a download keeps their name
+fn remote_entries(path: &str, items: &Value) -> Vec<Value> {
+    let base = if path.ends_with(':') { path.to_string() } else { format!("{}/", path.trim_end_matches('/')) };
+    let mut entries: Vec<Value> = items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| {
+            let (name, dir) = (i["Name"].as_str()?, i["IsDir"].as_bool().unwrap_or(false));
+            let url = format!("{base}{name}{}", if dir { "/" } else { "" });
+            Some(json!({"url": url, "title": name, "dir": dir, "kind": dir.then_some("folder"), "size": i["Size"].as_u64().filter(|_| !dir)}))
+        })
+        .collect();
+    entries.sort_by_key(|e| (!e["dir"].as_bool().unwrap_or(false), e["title"].as_str().unwrap_or("").to_lowercase()));
+    entries
+}
+
+#[tauri::command]
+async fn rclone_list(app: AppHandle, path: String, proxy: String) -> Result<Vec<Value>, String> {
+    remote_path(&path)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let list = |args: &[&str]| -> Result<Value, String> {
+            let mut cmd = rclone(&app, &proxy)?;
+            cmd.arg("lsjson").args(args).args(["--", &path]);
+            serde_json::from_slice(&rclone_output(cmd)?).map_err(|e| e.to_string())
+        };
+        // a path to a single file lists just that file
+        if !path.ends_with(':') && !path.ends_with('/') {
+            let one = list(&["--stat"])?;
+            if one["IsDir"] == false {
+                return Ok(vec![json!({"url": path, "title": one["Name"], "dir": false, "size": one["Size"].as_u64()})]);
+            }
+        }
+        Ok(remote_entries(&path, &list(&[])?))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// FTP and SFTP ignore the usual proxy variables and would connect directly: hand them rclone's own
+fn rclone_proxy(cmd: &mut Command, proxy: &str) {
+    let (kind, value) = match proxy.split_once("://") {
+        Some((scheme, host)) if scheme.starts_with("socks") => ("SOCKS", host),
+        Some(_) => ("HTTP", proxy),
+        None => return,
+    };
+    for backend in ["FTP", "SFTP"] {
+        cmd.env(format!("RCLONE_{backend}_{kind}_PROXY"), value);
+    }
 }
 
 // uv installs and runs the Python tools (gallery-dl, streamlink) with a Python of its own
@@ -877,7 +1248,7 @@ async fn tool_versions(app: AppHandle) -> Value {
         out.lines()
             .next()?
             .split_whitespace()
-            .map(|w| w.trim_start_matches("version="))
+            .map(|w| w.trim_start_matches("version=").trim_start_matches('v'))
             .find(|w| w.starts_with(|c: char| c.is_ascii_digit()) || w.starts_with("N-"))
             .map(str::to_string)
     };
@@ -886,6 +1257,7 @@ async fn tool_versions(app: AppHandle) -> Value {
     out["monolith"] = json!(v("monolith", "--version"));
     out["tdl"] = json!(v("tdl", "version"));
     out["megatools"] = json!(v("megatools", "--version"));
+    out["rclone"] = json!(v("rclone", "version"));
     if cfg!(target_os = "macos") && system_megatools().is_some() {
         out["megatools"] = json!("installed");
     }
@@ -2152,7 +2524,10 @@ async fn probe(app: AppHandle, id: u32, url: String, proxy: String) -> Result<()
     // --no-quiet: -j hides yt-dlp's step lines; they come on stdout between the JSON lines and go to the UI as "probe-log"
     let mut child = ytdlp(&app)
         .args(["--proxy", &proxy])
-        .args(["-j", "--no-quiet", "--flat-playlist", "--no-playlist", "--"])
+        .args(["-j", "--no-quiet", "--no-playlist"])
+        // Bilibili's flat search results have neither title nor thumbnail: read each video instead (slower)
+        .args((!url.starts_with("bilisearch")).then_some("--flat-playlist"))
+        .arg("--")
         .arg(&url)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2234,6 +2609,9 @@ async fn download(
     }
     if let Some(extra) = tool.as_deref().filter(|t| EXTRA.contains(t)) {
         return extra_download(&app, id, extra, &url, &dir, &proxy);
+    }
+    if tool.as_deref() == Some("tgexport") {
+        return telegram_export(&app, id, &url, &dir, &proxy, quality.as_deref().unwrap_or(""), name.as_deref().unwrap_or("Telegram"));
     }
     if tool.as_deref() == Some("streamlink") {
         return live_download(
@@ -2501,6 +2879,131 @@ async fn test_proxy(proxy: String) -> Result<String, String> {
 }
 
 // The newest entries of a followed channel or playlist, without downloading anything
+// a safe file name that keeps its extension when a long one has to be cut
+fn file_name(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if name.chars().count() > 80 && ext.len() <= 10 => format!("{}.{}", safe_name(stem), safe_name(ext)),
+        _ => safe_name(name),
+    }
+}
+
+// Name search where yt-dlp has none (or its own is broken)
+fn search_results(source: &str, v: &Value) -> Vec<Value> {
+    let docs = match source {
+        "ia" => &v["response"]["docs"],
+        "nico" => &v["data"],
+        "podcast" | "books" => &v["results"],
+        "github" => &v["items"],
+        "ghfiles" => &v["assets"],
+        _ => v,
+    };
+    let text = |v: &Value| v.as_str().map(str::to_string).or_else(|| v[0].as_str().map(str::to_string));
+    // links from these services are downloaded or fetched: web addresses only
+    let web = |v: &Value| v.as_str().filter(|u| u.starts_with("https://") || u.starts_with("http://")).map(str::to_string);
+    docs.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| {
+            Some(match source {
+                "ia" => {
+                    let id = d["identifier"].as_str()?;
+                    json!({"url": format!("https://archive.org/details/{id}"), "title": text(&d["title"]).unwrap_or(id.into()),
+                        "thumbnail": format!("https://archive.org/services/img/{id}"), "kind": d["mediatype"].as_str(), "by": text(&d["creator"]), "size": d["item_size"].as_u64()})
+                }
+                "nico" => {
+                    let id = d["contentId"].as_str()?;
+                    json!({"url": format!("https://www.nicovideo.jp/watch/{id}"), "title": d["title"].as_str()?,
+                        "thumbnail": web(&d["thumbnailUrl"]), "duration": d["lengthSeconds"].as_u64()})
+                }
+                "podcast" => json!({"url": web(&d["feedUrl"])?, "title": d["collectionName"].as_str()?, "by": d["artistName"].as_str(),
+                    "thumbnail": web(&d["artworkUrl100"]), "kind": d["trackCount"].as_u64().map(|n| format!("{n} episodes"))}),
+                "books" => {
+                    let formats = &d["formats"];
+                    let (ext, url) = [("epub", "application/epub+zip"), ("pdf", "application/pdf"), ("txt", "text/plain; charset=utf-8"), ("txt", "text/plain; charset=us-ascii")]
+                        .iter()
+                        .find_map(|(ext, mime)| Some((*ext, web(&formats[*mime])?)))?;
+                    let (title, by) = (d["title"].as_str()?, d["authors"][0]["name"].as_str());
+                    let short: String = title.chars().take(80).collect();
+                    let file = safe_name(&by.map_or(short.clone(), |a| format!("{short} - {a}")));
+                    json!({"url": url, "title": title, "by": by, "kind": ext.to_uppercase(), "file": format!("{file}.{ext}"),
+                        "thumbnail": web(&formats["image/jpeg"]), "downloads": d["download_count"].as_u64()})
+                }
+                "github" => json!({"url": web(&d["html_url"])?, "title": d["full_name"].as_str()?, "by": d["description"].as_str(),
+                    "thumbnail": web(&d["owner"]["avatar_url"]), "kind": d["stargazers_count"].as_u64().map(|n| format!("★ {n}"))}),
+                "ghfiles" => {
+                    let name = d["name"].as_str()?;
+                    json!({"url": web(&d["browser_download_url"])?, "title": name, "file": file_name(name), "kind": v["tag_name"].as_str(),
+                        "size": d["size"].as_u64(), "downloads": d["download_count"].as_u64()})
+                }
+                "hf" | "hfd" => {
+                    let id = d["id"].as_str()?;
+                    let path = if source == "hfd" { "datasets/" } else { "" };
+                    json!({"url": format!("https://huggingface.co/{path}{id}"), "title": id, "kind": d["pipeline_tag"].as_str(), "downloads": d["downloads"].as_u64()})
+                }
+                _ => return None,
+            })
+        })
+        .collect()
+}
+
+#[tauri::command]
+async fn search(source: String, query: String, proxy: String) -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || search_blocking(&source, &query, &proxy)).await.map_err(|e| e.to_string())?
+}
+
+fn search_blocking(source: &str, query: &str, proxy: &str) -> Result<Vec<Value>, String> {
+    use_proxy(proxy);
+    let http = agent()?;
+    let request = match source {
+        "ia" => {
+            // plain words only: the rest is the search engine's own syntax
+            let words: String = query.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+            http.get("https://archive.org/advancedsearch.php")
+                .query("q", format!("({words}) AND mediatype:(movies OR audio OR texts OR software OR image)"))
+                .query("fl[]", "identifier,title,mediatype,item_size,creator")
+                .query("sort[]", "downloads desc")
+                .query("rows", "20")
+                .query("output", "json")
+        }
+        "hf" | "hfd" => http
+            .get(format!("https://huggingface.co/api/{}", if source == "hf" { "models" } else { "datasets" }))
+            .query("search", query)
+            .query("sort", "downloads")
+            .query("direction", "-1")
+            .query("limit", "20"),
+        "nico" => http
+            .get("https://snapshot.search.nicovideo.jp/api/v2/snapshot/video/contents/search")
+            .query("q", query)
+            .query("targets", "title,description,tags")
+            .query("fields", "contentId,title,lengthSeconds,thumbnailUrl")
+            .query("_sort", "-viewCounter")
+            .query("_limit", "20")
+            .query("_context", "personal-downloader"),
+        "podcast" => http.get("https://itunes.apple.com/search").query("media", "podcast").query("limit", "20").query("term", query),
+        "books" => http.get("https://gutendex.com/books/").query("search", query),
+        "github" => http.get("https://api.github.com/search/repositories").query("per_page", "20").query("q", query),
+        "ghfiles" => {
+            let ok = |p: &str| !p.is_empty() && p != "." && p != ".." && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+            if !query.split_once('/').is_some_and(|(o, n)| ok(o) && ok(n)) {
+                return Err("Not a GitHub project".into());
+            }
+            http.get(format!("https://api.github.com/repos/{query}/releases/latest"))
+        }
+        _ => return Err("Unknown search source".into()),
+    };
+    let github = source.starts_with("g");
+    let mut response = request.header("User-Agent", "personal-downloader").call().map_err(|e| match e {
+        ureq::Error::StatusCode(404) if source == "ghfiles" => "This project has no published releases.".into(),
+        ureq::Error::StatusCode(403 | 429) if github => "GitHub's hourly search limit is used up. Try again later.".into(),
+        ureq::Error::StatusCode(code) if code >= 500 => {
+            format!("This search service is busy or down right now. Try again in a moment, or pick another source.\nHTTP {code}")
+        }
+        e => e.to_string(),
+    })?;
+    let body = response.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    Ok(search_results(source, &serde_json::from_str(&body).map_err(|e| e.to_string())?))
+}
+
 #[tauri::command]
 async fn list_entries(app: AppHandle, url: String, proxy: String) -> Result<Value, String> {
     let mut cmd = ytdlp(&app);
@@ -2639,13 +3142,47 @@ fn quit(app: AppHandle) {
     app.exit(0);
 }
 
-#[tauri::command]
-async fn list_sites(app: AppHandle) -> Result<Vec<String>, String> {
-    let o = ytdlp(&app).arg("--list-extractors").output().map_err(start_err)?;
-    if !o.status.success() {
-        return Err(last_error(&String::from_utf8_lossy(&o.stderr)));
+// [site, domain] for every site gallery-dl knows, from `--list-extractors`
+fn gallery_sites(out: &str) -> Vec<(String, String)> {
+    let mut sites = std::collections::BTreeMap::new();
+    let mut category = "";
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("Category: ") {
+            category = rest.split(" - ").next().unwrap_or("").trim();
+        } else if let Some(url) = line.strip_prefix("Example : ")
+            && let Some(host) = url.trim().split_once("://").and_then(|(_, rest)| rest.split('/').next())
+            && !category.is_empty()
+        {
+            sites.entry(category.to_string()).or_insert_with(|| host.trim_start_matches("www.").to_string());
+        }
     }
-    Ok(String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+    sites.into_iter().collect()
+}
+
+// the plugin names from `streamlink --plugins`, without the ones for plain stream addresses
+fn live_sites(out: &str) -> Vec<String> {
+    let list = out.split_once("plugins:").map_or("", |(_, rest)| rest);
+    list.split(',').map(str::trim).filter(|n| !n.is_empty() && !matches!(*n, "dash" | "hls" | "http")).map(str::to_string).collect()
+}
+
+// Every site the installed tools support; a list is empty when its tool isn't installed
+#[tauri::command]
+async fn list_sites(app: AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let o = ytdlp(&app).arg("--list-extractors").output().map_err(start_err)?;
+        if !o.status.success() {
+            return Err(last_error(&String::from_utf8_lossy(&o.stderr)));
+        }
+        let video: Vec<String> = String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        let run = |name: &str, flag: &str| {
+            let path = bin_dir(&app).join(exe(name));
+            let out = path.exists().then(|| tool(&app, path).arg(flag).output().ok()).flatten();
+            out.filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+        };
+        Ok(json!({"video": video, "images": gallery_sites(&run("gallery-dl", "--list-extractors")), "live": live_sites(&run("streamlink", "--plugins"))}))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // managed = the app's own standalone copy, which can update itself; otherwise yt-dlp comes from PATH (pip, brew…)
@@ -2758,6 +3295,13 @@ pub fn run() {
             tdl_password,
             tdl_login_cancel,
             tool_sizes,
+            search,
+            telegram_channel,
+            rclone_remotes,
+            rclone_add,
+            rclone_add_cancel,
+            rclone_remove,
+            rclone_list,
             update_ytdlp,
             ytdlp_info,
             install_ytdlp,
@@ -2808,6 +3352,86 @@ mod tests {
         let text = format!("Scan\r\n{}\u{1b}[11A", format!("{row}\r\n").repeat(11));
         assert_eq!(qr_block(&plain(&text)).unwrap().len(), 11);
         assert!(qr_block(&row).is_none());
+    }
+
+    #[test]
+    #[ignore] // asks the real sites
+    fn searches_the_real_sites() {
+        for source in ["ia", "hf", "hfd", "nico", "podcast", "books", "github", "ghfiles"] {
+            let query = if source == "ghfiles" {
+                "cli/cli"
+            } else if source == "books" {
+                "pride prejudice"
+            } else {
+                "music"
+            };
+            let found = search_blocking(source, query, "").unwrap();
+            println!("{source}: {} results, first {:?}", found.len(), found.first().map(|f| &f["url"]));
+            assert!(!found.is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    #[ignore] // reads a real channel page
+    fn reads_a_real_channel_page() {
+        let channel = tauri::async_runtime::block_on(telegram_channel("https://t.me/telegram".into(), String::new())).unwrap();
+        println!("channel: {} image={}", channel["title"], channel["image"].is_string());
+        assert!(channel["image"].is_string());
+    }
+
+    #[test]
+    fn keeps_cloud_paths_apart_from_options() {
+        for bad in ["-x:a", ":local:/etc", "r,opt=1:a", "9x:a", "nocolon"] {
+            assert!(remote_path(bad).is_err(), "{bad}");
+        }
+        assert_eq!(remote_path("my-drive:a b/c").unwrap(), ("my-drive", "a b/c"));
+        let e = remote_entries("r:a/", &json!([{"Name": "z.txt", "IsDir": false, "Size": 3}, {"Name": "Dir", "IsDir": true, "Size": -1}]));
+        assert_eq!((e[0]["url"].as_str(), e[1]["url"].as_str(), e[1]["size"].as_u64()), (Some("r:a/Dir/"), Some("r:a/z.txt"), Some(3)));
+        assert_eq!(remote_entries("r:", &json!([{"Name": "f", "IsDir": false}]))[0]["url"], "r:f");
+    }
+
+    #[test]
+    fn reads_the_site_lists() {
+        let gallery = "XImageExtractor\nCategory: x - Subcategory: image\nExample : https://www.x.com/1\n\nCategory: x - Subcategory: user\nExample : https://x.com/u\n";
+        assert_eq!(gallery_sites(gallery), [("x".to_string(), "x.com".to_string())]);
+        assert_eq!(live_sites("Available plugins: abematv, dash, twitch\n"), ["abematv", "twitch"]);
+    }
+
+    #[test]
+    fn builds_search_result_links() {
+        let ia = search_results("ia", &json!({"response": {"docs": [{"identifier": "x1", "title": ["A"]}, {}]}}));
+        assert_eq!((ia.len(), ia[0]["url"].as_str(), ia[0]["title"].as_str()), (1, Some("https://archive.org/details/x1"), Some("A")));
+        let hf = search_results("hfd", &json!([{"id": "o/n"}]));
+        assert_eq!(hf[0]["url"], "https://huggingface.co/datasets/o/n");
+        assert_eq!(extra_tool(hf[0]["url"].as_str().unwrap()), Some("hf"));
+    }
+
+    #[test]
+    fn reads_telegram_channels() {
+        for (link, chat) in [
+            ("https://t.me/persian_trend_official", Some("persian_trend_official")),
+            ("t.me/s/durov/", Some("durov")),
+            ("https://t.me/c/12345", Some("12345")),
+        ] {
+            assert_eq!(telegram_chat(link).as_deref(), chat, "{link}");
+        }
+        for link in [
+            "https://t.me/durov/12",
+            "https://t.me/c/12345/6",
+            "https://t.me/+abc",
+            "https://t.me/joinchat/x",
+            "https://example.com/durov",
+            "t.me/-x",
+        ] {
+            assert_eq!(telegram_chat(link), None, "{link}");
+        }
+        assert_eq!(file_name(&format!("{}.tar.gz", "a".repeat(200))), format!("{}.gz", "a".repeat(80)));
+        assert_eq!(date_time(0), "1970-01-01 00:00");
+        assert_eq!(date_time(1_709_251_199), "2024-02-29 23:59");
+        let export =
+            json!({"messages": [{"id": 2, "date": 60, "text": "b", "file": "x.jpg"}, {"id": 1, "date": 0, "text": "a", "file": ""}]});
+        let (text, media) = chat_text(&export, 0);
+        assert_eq!((text.as_str(), media), ("[1970-01-01 00:00] #1\na\n\n[1970-01-01 00:01] #2\n(media: x.jpg)\nb\n\n", 1));
     }
 
     #[test]

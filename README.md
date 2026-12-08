@@ -53,6 +53,8 @@ For restricted sites, configure **Settings → Connection** to import browser co
 
 ## Features
 
+- Search by name: YouTube, SoundCloud, Bilibili, Niconico, podcasts, Internet Archive, Project Gutenberg books, GitHub release files and Hugging Face
+- Export a Telegram channel's messages to a text file, for a chosen period, with its media if wanted
 - **Video and audio:** choose from the qualities a site provides, with resolution, codec, frame rate and estimated size shown before downloading.
 - **Playlists and channels:** search and select entries, choose a shared quality, and save into a playlist folder.
 - **Formats:** MP4, MKV, WebM and MOV video; MP3, M4A, Opus, FLAC and WAV audio, with optional metadata, cover art, subtitles and chapters.
@@ -81,6 +83,7 @@ For restricted sites, configure **Settings → Connection** to import browser co
 | [N_m3u8DL-RE](https://github.com/nilaoda/N_m3u8DL-RE) | Unencrypted HLS/DASH links. Installed on demand. |
 | [gdown](https://github.com/wkentaro/gdown) | Public Google Drive files and folders. Installed on demand. |
 | [megatools](https://github.com/megous/megatools) | MEGA links. On macOS, install it with Homebrew. |
+| [rclone](https://github.com/rclone/rclone) | Your own cloud storage: Dropbox, Google Drive, OneDrive, FTP, SFTP and WebDAV. Installed on demand. |
 | [tdl](https://github.com/iyear/tdl) | Telegram message links, after a one-time sign-in. Installed on demand. |
 | [monolith](https://github.com/Y2Z/monolith) | Saves a web page as one HTML file. Installed on demand. |
 | [internetarchive](https://github.com/jjjake/internetarchive) | Internet Archive items. Installed on demand. |
